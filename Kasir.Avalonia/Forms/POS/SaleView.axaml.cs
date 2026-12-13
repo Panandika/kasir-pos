@@ -614,7 +614,16 @@ public partial class SaleView : UserControl, INavigationAware
             string? printerName = _configRepo.Get("printer_name");
             if (string.IsNullOrEmpty(printerName)) return;
             var items = _saleRepo.GetItemsByJournalNo(sale.JournalNo);
-            byte[] data = BuildReceiptBytes(sale, items);
+            // sale_items has no product name column; look it up so the item line shows
+            // the name the cashier saw, not the code a second time.
+            foreach (var item in items)
+                item.ProductName ??= item.ProductCode == SalesService.MiscProductCode
+                    ? SalesService.MiscProductName
+                    : _productRepo.GetByCode(item.ProductCode)?.Name;
+            byte[] data = new ReceiptBuilder().BuildSaleReceipt(sale, items,
+                _configRepo.Get("store_name") ?? "TOKO", null, _clock.Now,
+                ReceiptBuilder.ResolveWidth(_configRepo.Get(ReceiptBuilder.WidthConfigKey)),
+                _configRepo.Get("store_address"), _configRepo.Get("store_tagline"));
             // Build on the UI thread: the constructor reads config through the shared
             // connection. Print() only talks to the device.
             var printer = new ReceiptPrinter(_configRepo);
@@ -622,44 +631,6 @@ public partial class SaleView : UserControl, INavigationAware
             if (!ok) await MsgBox.Show(NavigationService.Owner, "Struk tidak tercetak.\n" + (printer.LastError ?? "(tidak ada detail error)"));
         }
         catch (Exception ex) { await MsgBox.Show(NavigationService.Owner, "Print error: " + ex.Message); }
-    }
-
-    private byte[] BuildReceiptBytes(Sale sale, List<SaleItem> items)
-    {
-        string storeName = _configRepo.Get("store_name") ?? "TOKO";
-        string? addr = _configRepo.Get("store_address");
-        string? tagline = _configRepo.Get("store_tagline");
-        var r = new List<byte[]>
-        {
-            EscPosCommands.Init, EscPosCommands.CenterAlign, EscPosCommands.BoldOn,
-            EscPosCommands.Text(storeName + "\n"), EscPosCommands.BoldOff
-        };
-        if (!string.IsNullOrEmpty(addr)) r.Add(EscPosCommands.Text(addr + "\n"));
-        if (!string.IsNullOrEmpty(tagline)) r.Add(EscPosCommands.Text(tagline + "\n"));
-        r.Add(EscPosCommands.LeftAlign);
-        r.Add(EscPosCommands.Text($"Date: {sale.DocDate}\n"));
-        r.Add(EscPosCommands.Text($"No: {sale.JournalNo}  Kasir: {sale.Cashier}\n"));
-        r.Add(EscPosCommands.Text("================================\n"));
-        foreach (var item in items)
-        {
-            string name = item.ProductName ?? item.ProductCode;
-            if (name.Length > 24) name = name.Substring(0, 24);
-            r.Add(EscPosCommands.Text($"{name,-24}{Formatting.FormatCurrencyShort(item.Value),8}\n"));
-        }
-        r.Add(EscPosCommands.Text("================================\n"));
-        r.Add(EscPosCommands.BoldOn);
-        r.Add(EscPosCommands.Text($"TOTAL: {Formatting.FormatCurrency(sale.TotalValue),26}\n"));
-        r.Add(EscPosCommands.BoldOff);
-        if (sale.CashAmount > 0) r.Add(EscPosCommands.Text($"TUNAI: {Formatting.FormatCurrency(sale.CashAmount),26}\n"));
-        if (sale.NonCash > 0) r.Add(EscPosCommands.Text($"KARTU: {Formatting.FormatCurrency(sale.NonCash),26}\n"));
-        // Without this line a voucher-paid receipt did not add up to TOTAL (#19).
-        if (sale.VoucherAmount > 0) r.Add(EscPosCommands.Text($"VOUCHER: {Formatting.FormatCurrency(sale.VoucherAmount),24}\n"));
-        if (sale.ChangeAmount > 0) r.Add(EscPosCommands.Text($"KEMBALI: {Formatting.FormatCurrency(sale.ChangeAmount),24}\n"));
-        r.Add(EscPosCommands.Text("================================\n"));
-        r.Add(EscPosCommands.CenterAlign);
-        r.Add(EscPosCommands.Text("Terima kasih!\n\n\n"));
-        r.Add(EscPosCommands.PartialCut);
-        return r.SelectMany(b => b).ToArray();
     }
 
     private void OpenCashDrawer()
