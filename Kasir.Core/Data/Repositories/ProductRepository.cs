@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using Microsoft.Data.Sqlite;
 using Kasir.Models;
 
@@ -264,9 +265,21 @@ namespace Kasir.Data.Repositories
         // Why stored prices may not be changed on this till right now, or null when they may.
         // Read from config every call.
         public string PriceChangeBlockedReason =>
-            string.Equals(new ConfigRepository(_db).Get("register_id"), TestRegisterId, StringComparison.Ordinal)
+            IsTestRegister(new ConfigRepository(_db).Get("register_id"))
                 ? TestRegisterMessage
                 : null;
+
+        // True when config register_id names the test register 99 under any spelling the rest
+        // of the code accepts as register 99: "99", "099" (PosIdRange reads it as 99), " 99 ",
+        // or the slot form "KLR-99" (DbConnection.NormalizeRegisterId). Anything that is not
+        // a register number, or is another one, is not the test register.
+        public static bool IsTestRegister(string registerId)
+        {
+            string digits = DbConnection.NormalizeRegisterId(registerId);
+            return digits != null
+                && int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out int number)
+                && number == int.Parse(TestRegisterId, CultureInfo.InvariantCulture);
+        }
 
         private void EnsurePriceChangeAllowed(Product product)
         {

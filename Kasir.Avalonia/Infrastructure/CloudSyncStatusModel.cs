@@ -234,11 +234,16 @@ public sealed class CloudSyncStatusModel : INotifyPropertyChanged
         try
         {
             // Timer thread: GetConnection() is the UI thread's connection and throws here.
+            // Only what the uploader actually ships (default scope: sales) and only rows meant for
+            // upload: queued products, purchases etc. are never uploaded and would keep it red.
+            // The scope is the default CloudSyncConfig: the uploader inside the POS (CloudUploadHost)
+            // is never configured otherwise (CloudUploadHostTests pins this); a standalone worker
+            // on the same machine with other OutboxTables is not visible from here.
             using var conn = DbConnection.CreateConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM sync_queue WHERE cloud_synced=0";
-            var result = cmd.ExecuteScalar();
-            var depth = result is null ? 0 : Convert.ToInt32(result);
+            var depth = (int)Math.Min(
+                new Kasir.Data.Repositories.SyncQueueRepository(conn)
+                    .CountCloudUnsent(new Kasir.CloudSync.CloudSyncConfig().OutboxTableList()),
+                int.MaxValue);
             QueueDepth = depth;
             // Only flip Connected ↔ Queued; leave Waking/Disconnected/Error alone.
             if (State is CloudSyncState.Connected or CloudSyncState.Queued)

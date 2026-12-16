@@ -37,6 +37,10 @@ namespace Kasir.Data
         private static readonly string ConnectionString =
             string.Format("Data Source={0}", DbPath);
 
+        // Where kasir.db lives, for code that opens it on its own connection (the in-process
+        // cloud uploader). Only valid to open once IsInitialized.
+        public static string DatabasePath => DbPath;
+
         private static SqliteConnection _connection;
 
         // True once InitializeDatabase() has finished (first-run choice handled, schema

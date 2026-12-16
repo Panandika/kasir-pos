@@ -36,6 +36,14 @@ namespace Kasir.Utils
             return "^" + ReceiptPrefix + "-" + registerId + "-[0-9]{4}-[0-9]{1,9}$";
         }
 
+        // True for a receipt number of ANY register (KLR-{register}-{YYMM}-{SEQ}), i.e. a sale
+        // a till wrote. False for legacy numbers (GHIST-..., FoxPro numbers) and other shapes.
+        public static bool IsReceiptNumber(string journalNo)
+        {
+            return !string.IsNullOrEmpty(journalNo)
+                && Regex.IsMatch(journalNo, "^" + ReceiptPrefix + "-[0-9]{1,3}-[0-9]{4}-[0-9]{1,9}$");
+        }
+
         // Same shape for any per-register document (OPN, BPB, MSK, TRM, BMC, ...):
         // PRE-{register}-{YYMM}-{SEQ}. Receipt numbers are the PRE = KLR case.
         public static string DocumentRegexPattern(string registerId)

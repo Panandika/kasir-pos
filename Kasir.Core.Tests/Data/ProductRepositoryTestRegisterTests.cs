@@ -44,6 +44,37 @@ namespace Kasir.Tests.Data
 
         private Product Load() => _repo.GetByCode("P001");
 
+        [TestCase("99", true)]
+        [TestCase("099", true)]
+        [TestCase("99 ", true)]
+        [TestCase(" 99", true)]
+        [TestCase("KLR-99", true)]
+        [TestCase("01", false)]
+        [TestCase("9", false)]
+        [TestCase("19", false)]
+        [TestCase("199", false)]
+        [TestCase("990", false)]
+        [TestCase("", false)]
+        [TestCase(null, false)]
+        public void IsTestRegister_ReadsTheRegisterNumber_NotTheExactString(string registerId, bool expected)
+        {
+            ProductRepository.IsTestRegister(registerId).Should().Be(expected);
+        }
+
+        [TestCase("099")]
+        [TestCase("99 ")]
+        public void OnRegister99UnderAnotherSpelling_TheStoredPricesAreStillLocked(string registerId)
+        {
+            _config.Set("register_id", registerId);
+            var p = Load();
+            p.Price = 123456L;
+
+            Action act = () => _repo.Update(p);
+
+            act.Should().Throw<PriceChangeBlockedException>().WithMessage(Message);
+            _repo.PriceChangeBlockedReason.Should().Be(Message);
+        }
+
         [TestCase(nameof(Kasir.Models.Product.Price))]
         [TestCase(nameof(Kasir.Models.Product.Price1))]
         [TestCase(nameof(Kasir.Models.Product.Price2))]

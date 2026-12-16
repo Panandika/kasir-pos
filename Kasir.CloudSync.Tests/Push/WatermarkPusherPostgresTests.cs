@@ -63,7 +63,9 @@ namespace Kasir.CloudSync.Tests.Push
             await using var pg = new NpgsqlConnection(_baseConn);
             await pg.OpenAsync();
             await ExecAsync(pg, $"CREATE SCHEMA {_schema};");
-            foreach (var t in new[] { "stock_movements", "shifts", "sales" })
+            // A sale can upload its lines too: sales + sale_items with the cloud's id default.
+            await CloudSaleTables.CreateAsync(pg, _schema, withForeignKeys: false);
+            foreach (var t in new[] { "stock_movements", "shifts" })
             {
                 bool inPublic = Convert.ToBoolean(await ScalarAsync(pg,
                     $"SELECT to_regclass('public.{t}') IS NOT NULL;"));
@@ -233,6 +235,120 @@ namespace Kasir.CloudSync.Tests.Push
             r.Conflicts.Should().Equal(1L);
             (await CloudScalar("SELECT opening_cash FROM shifts WHERE id = 1 AND register_id = '01'")).Should().Be(555L, "the real cloud shift is untouched");
             (await CloudScalar("SELECT opened_at FROM shifts WHERE id = 1 AND register_id = '01'")).Should().Be("2026-09-01 07:00:00");
+        }
+
+        [Test]
+        public async Task RefusedStockLine_IsReKeyed_AndSentUnderTheNewId_TheCloudRowIsKept()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            var sale = Sell(1);
+            long posId = Convert.ToInt64(new SqliteCommand("SELECT max(id) FROM stock_movements", _db).ExecuteScalar());
+            await using (var pg = new NpgsqlConnection(_sinkConn))
+            {
+                await pg.OpenAsync();
+                await ExecAsync(pg,
+                    $@"INSERT INTO stock_movements (id, product_code, journal_no, movement_type, doc_date, period_code, qty_out)
+                       VALUES ({posId}, 'OTHER', 'GHIST-LEGACY', 'SALE', '2001-01-01', '200101', 700);");
+            }
+            var pusher = Pusher();
+            string key = WatermarkPusher.StockMovementsWatermarkKey;
+            (await pusher.PushTableAsync("stock_movements", key, 100, CancellationToken.None)).Conflicts.Should().Equal(posId);
+
+            var resolution = await pusher.ResolveConflictsAsync(CancellationToken.None);
+            var next = await pusher.PushTableAsync("stock_movements", key, 100, CancellationToken.None);
+
+            resolution.Rekeyed.Should().Be(1);
+            next.Pushed.Should().Be(1);
+            next.Conflicts.Should().BeEmpty();
+            long newId = Convert.ToInt64(new SqliteCommand("SELECT max(id) FROM stock_movements", _db).ExecuteScalar());
+            newId.Should().Be(posId + 1);
+            (await CloudScalar($"SELECT journal_no FROM stock_movements WHERE id = {posId}")).Should().Be("GHIST-LEGACY");
+            (await CloudScalar($"SELECT qty_out FROM stock_movements WHERE id = {posId}")).Should().Be(700L);
+            (await CloudScalar($"SELECT journal_no || ' ' || qty_out FROM stock_movements WHERE id = {newId}"))
+                .Should().Be(sale.JournalNo + " 100");
+            (await CloudScalar("SELECT count(*) FROM stock_movements")).Should().Be(2L);
+        }
+
+        [Test]
+        public async Task WebsiteRequestMovement_IsPushedInItsOwnPass_AndAForeignRowAtItsIdIsNeverOverwritten()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            new ConfigRepository(_db).Set("cloud_push_dashboard_movements", "true");
+            long floor = StockMovementRepository.DashboardIdFloor;
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText =
+                    $@"INSERT INTO stock_movements (id, product_code, journal_no, movement_type, doc_date, period_code,
+                          location_code, qty_in, qty_out, val_in, val_out, cost_price, changed_at, created_at)
+                       VALUES ({floor}, 'P001', 'PURCHASE:r1', 'PURCHASE', '2026-10-09', '202610', 'T', 500, 0, 0, 0, 0, '2026-10-09 15:00:00', '2026-10-09 15:00:00'),
+                              ({floor + 1}, 'P001', 'PURCHASE:r2', 'PURCHASE', '2026-10-09', '202610', 'T', 300, 0, 0, 0, 0, '2026-10-09 15:00:00', '2026-10-09 15:00:00')";
+                cmd.ExecuteNonQuery();
+            }
+            await using (var pg = new NpgsqlConnection(_sinkConn))
+            {
+                await pg.OpenAsync();
+                await ExecAsync(pg,
+                    $@"INSERT INTO stock_movements (id, product_code, journal_no, movement_type, doc_date, period_code, qty_in)
+                       VALUES ({floor + 1}, 'P001', 'PURCHASE:other', 'PURCHASE', '2026-10-09', '202610', 999);");
+            }
+            var pusher = Pusher();
+
+            var main = await pusher.PushTableAsync("stock_movements", WatermarkPusher.StockMovementsWatermarkKey, 100, CancellationToken.None);
+            var dash = await pusher.PushTableAsync("stock_movements", WatermarkPusher.StockMovementsDashboardWatermarkKey, 100, CancellationToken.None);
+
+            main.Read.Should().Be(0, "the main pass never reads the website-request range");
+            dash.Pushed.Should().Be(1);
+            dash.Conflicts.Should().Equal(floor + 1);
+            (await CloudScalar($"SELECT qty_in FROM stock_movements WHERE id = {floor}")).Should().Be(500L);
+            (await CloudScalar($"SELECT journal_no || ' ' || qty_in FROM stock_movements WHERE id = {floor + 1}"))
+                .Should().Be("PURCHASE:other 999");
+
+            var resolution = await pusher.ResolveConflictsAsync(CancellationToken.None);
+            var after = await pusher.PushTableAsync("stock_movements", WatermarkPusher.StockMovementsDashboardWatermarkKey, 100, CancellationToken.None);
+
+            resolution.Rekeyed.Should().Be(1);
+            after.Pushed.Should().Be(1);
+            (await CloudScalar("SELECT count(*) FROM stock_movements")).Should().Be(3L);
+            (await CloudScalar($"SELECT journal_no || ' ' || qty_in FROM stock_movements WHERE id = {floor + 2}"))
+                .Should().Be("PURCHASE:r2 300");
+        }
+
+        [Test]
+        public async Task RestoredTillShift1OpenedBeforeItsFirstReconcile_EndsInTheCloudUnderANewId()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "INSERT INTO shifts (id, register_id, shift_number, cashier_id, opened_at, status) VALUES (1,'01','1',1,'2026-10-09 07:00:00','O')";
+                cmd.ExecuteNonQuery();
+            }
+            await using (var pg = new NpgsqlConnection(_sinkConn))
+            {
+                await pg.OpenAsync();
+                await ExecAsync(pg,
+                    @"INSERT INTO shifts (id, register_id, shift_number, cashier_id, opened_at, status, opening_cash)
+                      VALUES (1, '01', '1', 1, '2026-09-01 07:00:00', 'C', 555);");
+            }
+            var pusher = Pusher();
+            (await pusher.PushTableAsync("shifts", WatermarkPusher.ShiftsWatermarkKey, 100, CancellationToken.None))
+                .Conflicts.Should().Equal(1L);
+
+            (await pusher.ResolveConflictsAsync(CancellationToken.None)).Rekeyed.Should().Be(0, "still open");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE shifts SET status='C', closed_at='2026-10-09 21:00:00', closing_cash=90000000 WHERE id = 1";
+                cmd.ExecuteNonQuery();
+            }
+            (await pusher.ResolveConflictsAsync(CancellationToken.None)).Rekeyed.Should().Be(1);
+            var next = await pusher.PushTableAsync("shifts", WatermarkPusher.ShiftsWatermarkKey, 100, CancellationToken.None);
+
+            next.Pushed.Should().Be(1);
+            (await CloudScalar("SELECT count(*) FROM shifts WHERE register_id = '01'")).Should().Be(2L);
+            (await CloudScalar("SELECT opening_cash FROM shifts WHERE id = 1 AND register_id = '01'")).Should().Be(555L);
+            (await CloudScalar("SELECT status || ' ' || closing_cash FROM shifts WHERE id = 2 AND register_id = '01'"))
+                .Should().Be("C 90000000");
+            (await CloudScalar("SELECT opened_at FROM shifts WHERE id = 2 AND register_id = '01'"))
+                .Should().Be("2026-10-09 07:00:00", "the restored till's own shift, not the cloud's shift 1");
         }
 
         [Test]

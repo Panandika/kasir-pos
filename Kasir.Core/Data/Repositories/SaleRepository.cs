@@ -231,7 +231,7 @@ namespace Kasir.Data.Repositories
         {
             return new SaleItem
             {
-                Id = SqlHelper.GetInt(reader, "id"),
+                Id = SqlHelper.GetLong(reader, "id"),
                 JournalNo = SqlHelper.GetString(reader, "journal_no"),
                 ProductCode = SqlHelper.GetString(reader, "product_code"),
                 Remark = SqlHelper.GetString(reader, "remark"),

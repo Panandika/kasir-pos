@@ -61,6 +61,10 @@ namespace Kasir.CloudSync.Tests.Worker
             _sink = new InMemoryMirrorSink();
             _counterSource = new FakeCloudCounterSource();
             new ConfigRepository(_db).Set("register_id", "01");
+            // These tests are about the multi-register (LAN) shape: the cloud reader only takes
+            // rows the LAN push marked 'synced'. The single-till shape is in SaleLinesUploadTests.
+            new ConfigRepository(_db).Set("sync_enabled", "true");
+            new ConfigRepository(_db).Set("sync_hub_share", "\\\\KASIR01\\kasir\\sync");
         }
 
         [TearDown]
@@ -126,6 +130,283 @@ namespace Kasir.CloudSync.Tests.Worker
             _sink.Table("shifts").Should().HaveCount(1);
             pull.Calls.Should().Be(1);
             _sink.Tables.ContainsKey("products").Should().BeFalse("products are outside the default push scope");
+        }
+
+        private void InsertMovementRaw(long id, string journal, string type, int qtyIn, int qtyOut)
+        {
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText =
+                @"INSERT INTO stock_movements (id, product_code, journal_no, movement_type, doc_date, period_code,
+                    location_code, qty_in, qty_out, val_in, val_out, cost_price, changed_at, created_at)
+                  VALUES (@id, 'P001', @j, @t, '2026-10-09', '202610', 'T', @qi, @qo, 0, 0, 0, '2026-10-09 15:00:00', '2026-10-09 15:00:00')";
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.Parameters.AddWithValue("@j", journal);
+            cmd.Parameters.AddWithValue("@t", type);
+            cmd.Parameters.AddWithValue("@qi", qtyIn);
+            cmd.Parameters.AddWithValue("@qo", qtyOut);
+            cmd.ExecuteNonQuery();
+        }
+
+        [Test]
+        public async Task Tick_PushesWebsiteRequestMovements_AndReKeysARefusedLine()
+        {
+            long floor = StockMovementRepository.DashboardIdFloor;
+            PosIdRange.TryForRegister("01", out long lo01, out _);
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            new ConfigRepository(_db).Set("cloud_push_dashboard_movements", "true");
+            // The cloud already holds a different movement under local id 40.
+            _sink.Table("stock_movements")["40"] = new Dictionary<string, object>
+            {
+                ["id"] = 40L, ["journal_no"] = "KLR-01-2610-9999", ["product_code"] = "OTHER", ["movement_type"] = "SALE"
+            };
+            InsertMovementRaw(40, "KLR-01-2610-0001", "SALE", 0, 100);
+            InsertMovementRaw(floor, "PURCHASE:r1", "PURCHASE", 500, 0);
+            var pull = new CountingPull();
+            var worker = Worker(pull);
+
+            bool first = await worker.TickAsync(CancellationToken.None);
+            bool second = await worker.TickAsync(CancellationToken.None);
+
+            first.Should().BeTrue();
+            second.Should().BeTrue();
+            var cloud = _sink.Table("stock_movements");
+            cloud.Should().ContainKey(floor.ToString(), "the website-request pass runs every tick");
+            cloud["40"]["journal_no"].Should().Be("KLR-01-2610-9999", "the cloud's own row is never overwritten");
+            cloud.Should().ContainKey((lo01 + 1).ToString(), "the refused line was re-keyed in the first tick and sent in the second");
+            cloud[(lo01 + 1).ToString()]["journal_no"].Should().Be("KLR-01-2610-0001");
+        }
+
+        // Without cloud_upload_enabled the worker does what it did before the switch existed.
+        [Test]
+        public async Task WithTheSwitchOff_TheWorkerDoesNoneOfTheNewThings()
+        {
+            long floor = StockMovementRepository.DashboardIdFloor;
+            var config = new ConfigRepository(_db);
+            config.Set("sync_enabled", "false"); // a single till
+            config.Set("cloud_push_dashboard_movements", "true"); // the second key alone changes nothing
+            SeedProduct("P001");
+            MakeSale("P001", 2); // queue row status 'pending': the LAN push never marks it on a single till
+            var viaLan = MakeSale("P001", 1);
+            using (var mark = _db.CreateCommand())
+            {
+                mark.CommandText = "UPDATE sync_queue SET status = 'synced' WHERE record_key = @k";
+                mark.Parameters.AddWithValue("@k", viaLan.JournalNo);
+                mark.ExecuteNonQuery();
+            }
+            _sink.Table("stock_movements")["40"] = new Dictionary<string, object>
+            {
+                ["id"] = 40L, ["journal_no"] = "KLR-01-2610-9999", ["product_code"] = "OTHER", ["movement_type"] = "SALE"
+            };
+            InsertMovementRaw(40, "KLR-01-2610-0001", "SALE", 0, 100);
+            InsertMovementRaw(floor, "PURCHASE:r1", "PURCHASE", 500, 0);
+            var worker = Worker(new CountingPull());
+
+            await worker.TickAsync(CancellationToken.None);
+            await worker.TickAsync(CancellationToken.None);
+
+            _sink.Table("sales").Keys.Should().Equal(new[] { viaLan.JournalNo },
+                "a queue row is read only once the LAN push marked it 'synced'; that one goes up as it always did");
+            _sink.Table("sale_items").Should().BeEmpty("header only: lines go up only with the switch on");
+            _sink.UploadSalesCalls.Should().Be(0);
+            var cloud = _sink.Table("stock_movements");
+            cloud.Should().NotContainKey(floor.ToString(), "the website-request pass is off");
+            cloud.Should().HaveCount(3, "the cloud's row 40 and the two sales' own movements");
+            cloud["40"]["journal_no"].Should().Be("KLR-01-2610-9999", "a refused line is not asked again or re-keyed");
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT id FROM stock_movements WHERE journal_no = 'KLR-01-2610-0001'";
+            Convert.ToInt64(cmd.ExecuteScalar()).Should().Be(40L, "still under its own id");
+            new ConfigRepository(_db).Get(WatermarkPusher.StockWatermarkRegisterKey).Should().BeNull();
+        }
+
+        [Test]
+        public async Task WithTheSwitchOn_ASingleTillSaleGoesUpWithItsLines_AndTheWebsiteRangeWaitsForItsOwnKey()
+        {
+            long floor = StockMovementRepository.DashboardIdFloor;
+            var config = new ConfigRepository(_db);
+            config.Set("sync_enabled", "false");
+            config.Set("cloud_upload_enabled", "true");
+            SeedProduct("P001");
+            var sale = MakeSale("P001", 2);
+            InsertMovementRaw(floor, "PURCHASE:r1", "PURCHASE", 500, 0);
+            var worker = Worker(new CountingPull());
+
+            await worker.TickAsync(CancellationToken.None);
+
+            _sink.Table("sales").Keys.Should().Contain(sale.JournalNo);
+            _sink.Table("sale_items").Values.Should().ContainSingle().Which["quantity"].Should().Be(200L);
+            _sink.Table("stock_movements").Should().NotContainKey(floor.ToString(), "cloud_push_dashboard_movements is off");
+
+            config.Set("cloud_push_dashboard_movements", "true");
+            await worker.TickAsync(CancellationToken.None);
+
+            _sink.Table("stock_movements").Should().ContainKey(floor.ToString());
+        }
+
+        // A tick that throws (not one that reports failure) is survived only with the switch on.
+        private sealed class ThrowingTickWorker : CloudSyncWorker
+        {
+            public int Ticks;
+            public Action OnTick;
+            public ThrowingTickWorker(ILogger<CloudSyncWorker> log, IOptions<CloudSyncConfig> options,
+                OutboxRouter router, WatermarkPusher pusher, IPullService pull, CloudCounterReconciler reconciler)
+                : base(log, options, router, pusher, pull, reconciler) { }
+
+            internal override Task<bool> TickAsync(CancellationToken ct)
+            {
+                Ticks++;
+                OnTick?.Invoke();
+                throw new InvalidOperationException("tick blew up");
+            }
+        }
+
+        private sealed class ListLogger : ILogger<CloudSyncWorker>
+        {
+            public List<(LogLevel Level, string Message)> Lines { get; } = new List<(LogLevel, string)>();
+            public IDisposable BeginScope<TState>(TState state) => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter) =>
+                Lines.Add((logLevel, formatter(state, exception)));
+        }
+
+        private ThrowingTickWorker ThrowingWorker(ILogger<CloudSyncWorker> logger = null, bool insideThePos = false)
+        {
+            var cfg = new CloudSyncConfig { PollIntervalSeconds = 1 };
+            var router = new OutboxRouter(_db, new SyncQueueRepository(_db), _sink, NullLogger<OutboxRouter>.Instance, cfg.OutboxTableList());
+            var pusher = new WatermarkPusher(_db, _sink, NullLogger<WatermarkPusher>.Instance);
+            _reconciler = new CloudCounterReconciler(_db, _counterSource, NullLogger<CloudCounterReconciler>.Instance);
+            return new ThrowingTickWorker(logger ?? NullLogger<CloudSyncWorker>.Instance, Options.Create(cfg), router, pusher,
+                new CountingPull(), _reconciler) { RunsInsideThePos = insideThePos };
+        }
+
+        private static async Task<bool> WaitFor(Func<bool> condition, int seconds = 15)
+        {
+            var until = DateTime.UtcNow.AddSeconds(seconds);
+            while (DateTime.UtcNow < until)
+            {
+                if (condition()) return true;
+                await Task.Delay(50);
+            }
+            return condition();
+        }
+
+        [Test]
+        public async Task WithTheSwitchOff_ATickThatThrows_EndsTheWorker_AsItAlwaysDid()
+        {
+            var worker = ThrowingWorker();
+
+            // The first tick throws before the loop's first await, so the host's StartAsync itself fails.
+            Func<Task> start = () => worker.StartAsync(CancellationToken.None);
+
+            await start.Should().ThrowAsync<InvalidOperationException>().WithMessage("tick blew up");
+
+            worker.ExecuteTask.IsFaulted.Should().BeTrue("the worker ended instead of carrying on");
+            worker.Ticks.Should().Be(1);
+        }
+
+        [Test]
+        public async Task WithTheSwitchOn_ATickThatThrows_IsSurvived_AndTheWorkerTicksAgain()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            var worker = ThrowingWorker();
+
+            await worker.StartAsync(CancellationToken.None);
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (worker.Ticks < 2 && DateTime.UtcNow < deadline) await Task.Delay(50);
+            bool endedEarly = worker.ExecuteTask.IsCompleted;
+            await worker.StopAsync(CancellationToken.None);
+
+            worker.Ticks.Should().BeGreaterThanOrEqualTo(2, "it ticked again after the throw");
+            endedEarly.Should().BeFalse();
+        }
+
+        // The switch read must not be what kills the loop: a read that fails (SQLite busy beyond
+        // its timeout; here, a closed connection) keeps the last known value.
+        [Test]
+        public async Task WithTheSwitchOn_AnUnreadableSwitch_KeepsTheLastKnownValue_AndTheWorkerCarriesOn()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            var worker = ThrowingWorker();
+            // The first tick throws before the loop's first await; the switch was read as on.
+            await worker.StartAsync(CancellationToken.None);
+            _db.Close();
+
+            bool ticked = await WaitFor(() => worker.Ticks >= 3);
+            bool endedEarly = worker.ExecuteTask.IsCompleted;
+            await worker.StopAsync(CancellationToken.None);
+
+            ticked.Should().BeTrue("the loop outlived reads of the switch that failed");
+            endedEarly.Should().BeFalse();
+        }
+
+        [Test]
+        public async Task InsideThePos_ATickThatThrows_IsSurvived_AndAnUnreadableSwitchDoesNotEndIt()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            var worker = ThrowingWorker(insideThePos: true);
+            await worker.StartAsync(CancellationToken.None);
+            _db.Close();
+
+            bool ticked = await WaitFor(() => worker.Ticks >= 3);
+            bool endedEarly = worker.ExecuteTask.IsCompleted;
+            await worker.StopAsync(CancellationToken.None);
+
+            ticked.Should().BeTrue();
+            endedEarly.Should().BeFalse("only the switch read as off, or a stop request, ends the in-app worker");
+        }
+
+        [Test]
+        public async Task InsideThePos_AnUnreadableSwitchFromTheStart_DoesNotStopTheWorker()
+        {
+            // The in-app worker is only ever started with the switch on: when it cannot be read
+            // at all, that is what is assumed, and no "turned off" is invented.
+            var log = new ListLogger();
+            var worker = ThrowingWorker(log, insideThePos: true);
+            _db.Close();
+
+            await worker.StartAsync(CancellationToken.None);
+            bool ticked = await WaitFor(() => worker.Ticks >= 2);
+            bool endedEarly = worker.ExecuteTask.IsCompleted;
+            await worker.StopAsync(CancellationToken.None);
+
+            ticked.Should().BeTrue();
+            endedEarly.Should().BeFalse();
+            log.Lines.Should().NotContain(l => l.Message.Contains("turned off"));
+            log.Lines.Count(l => l.Level == LogLevel.Warning && l.Message.Contains("Reading cloud_upload_enabled failed"))
+                .Should().Be(1, "said once while it stays unreadable");
+        }
+
+        [Test]
+        public async Task InsideThePos_ASwitchTurnedOffDuringATickThatThrows_EndsCleanly_NoExceptionEscapes()
+        {
+            var config = new ConfigRepository(_db);
+            config.Set("cloud_upload_enabled", "true");
+            var worker = ThrowingWorker(insideThePos: true);
+            worker.OnTick = () => config.Set("cloud_upload_enabled", "false");
+
+            await worker.StartAsync(CancellationToken.None); // must not throw: the in-app worker never dies of a tick
+
+            (await WaitFor(() => worker.ExecuteTask.IsCompleted)).Should().BeTrue();
+            worker.ExecuteTask.Status.Should().Be(TaskStatus.RanToCompletion);
+            worker.Ticks.Should().Be(1);
+        }
+
+        [Test]
+        public async Task InsideThePos_TurningTheSwitchOff_EndsTheWorkerCleanly_AndSaysSo()
+        {
+            var config = new ConfigRepository(_db);
+            config.Set("cloud_upload_enabled", "true");
+            var log = new ListLogger();
+            var worker = ThrowingWorker(log, insideThePos: true);
+            await worker.StartAsync(CancellationToken.None);
+            worker.Ticks.Should().Be(1, "it ticks while the switch is on, a throwing tick included");
+
+            config.Set("cloud_upload_enabled", "false");
+
+            (await WaitFor(() => worker.ExecuteTask.IsCompleted)).Should().BeTrue("the loop stops by itself");
+            worker.ExecuteTask.Status.Should().Be(TaskStatus.RanToCompletion, "a clean end, no exception escaped");
+            log.Lines.Should().Contain(l => l.Level == LogLevel.Warning
+                && l.Message.Contains("cloud_upload_enabled") && l.Message.Contains("turned off"));
+            log.Lines.Should().Contain(l => l.Message.Contains("stopped cleanly"));
         }
 
         [Test]

@@ -75,14 +75,14 @@ jobs:
         dotnet-version: '10.x'
 
     - name: Run the Postgres-backed CloudSync tests
-      run: dotnet test Kasir.CloudSync.Tests/Kasir.CloudSync.Tests.csproj -c Release --filter "FullyQualifiedName~Step0SafetyPostgresTests|FullyQualifiedName~WatermarkPusherPostgresTests|FullyQualifiedName~PullServicePostgresTests|FullyQualifiedName~SnapshotBuilderPostgresTests" --logger "trx;LogFileName=postgres-tests.trx" --results-directory TestResults
+      run: dotnet test Kasir.CloudSync.Tests/Kasir.CloudSync.Tests.csproj -c Release --filter "FullyQualifiedName~Step0SafetyPostgresTests|FullyQualifiedName~WatermarkPusherPostgresTests|FullyQualifiedName~PullServicePostgresTests|FullyQualifiedName~SnapshotBuilderPostgresTests|FullyQualifiedName~Step1UploadCorePostgresTests|FullyQualifiedName~InitialLoaderPostgresTests" --logger "trx;LogFileName=postgres-tests.trx" --results-directory TestResults
 
     # A filter that matches nothing (a renamed fixture) or fixtures that skip themselves
     # still make `dotnet test` exit 0. Require this many tests to have PASSED. Raise the
     # number when Postgres tests are added; never lower it to hide a skip.
     - name: Fail if too few Postgres tests passed
       run: |
-        MIN_PASSED=27
+        MIN_PASSED=47
         passed=$(grep -o 'outcome="Passed"' TestResults/postgres-tests.trx | wc -l)
         echo "Postgres tests passed: $passed (minimum $MIN_PASSED)"
         if [ "$passed" -lt "$MIN_PASSED" ]; then

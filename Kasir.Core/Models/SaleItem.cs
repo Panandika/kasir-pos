@@ -2,7 +2,9 @@ namespace Kasir.Models
 {
     public class SaleItem
     {
-        public int Id { get; set; }
+        // 64-bit: a till restored from a cloud snapshot carries the cloud's sale_items ids,
+        // which come from a sequence starting above 1,000,000,000,000 (dashboard 0093).
+        public long Id { get; set; }
         public string JournalNo { get; set; }
         public string ProductCode { get; set; }
         public string Remark { get; set; }

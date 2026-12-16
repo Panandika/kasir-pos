@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using Kasir.Data.Repositories;
 
 namespace Kasir.Sync
 {
@@ -44,6 +46,44 @@ namespace Kasir.Sync
             { "stock_adjustments", "stock_adjustment_items" },
             { "memorial_journals", "memorial_journal_lines" }
         };
+
+        public const string SyncEnabledKey = "sync_enabled";
+        public const string HubShareKey = "sync_hub_share";
+
+        // The one switch for everything the cloud uploader does beyond the original header-only
+        // push of sales, stock lines and shifts: sales with their lines, single-till queue
+        // reading, re-keying of refused stock lines and shifts, the register-change clamp, and
+        // the in-app uploader. config value "true" or "1"; absent or anything else = off.
+        public const string CloudUploadEnabledKey = "cloud_upload_enabled";
+
+        // Second switch, only meaningful with the first: pushing the stock movements the till
+        // wrote for website requests (ids >= 5,000,000,000). Off until the website's stock
+        // formula is changed to expect those rows.
+        public const string CloudPushDashboardMovementsKey = "cloud_push_dashboard_movements";
+
+        public static bool IsOn(string value)
+        {
+            var v = (value ?? "").Trim();
+            return v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1";
+        }
+
+        public static bool IsCloudUploadEnabled(ConfigRepository config) =>
+            IsOn(config.Get(CloudUploadEnabledKey));
+
+        public static bool IsDashboardMovementPushEnabled(ConfigRepository config) =>
+            IsCloudUploadEnabled(config) && IsOn(config.Get(CloudPushDashboardMovementsKey));
+
+        // True when this register takes part in multi-register LAN sync: config
+        // sync_enabled is "true" (or "1") AND sync_hub_share is not empty. Fresh and
+        // restored databases are seeded sync_enabled = 'false' and a PLACEHOLDER hub share
+        // (\\KASIR01\kasir\sync), so the share alone cannot tell a single till from a LAN
+        // register; nothing else reads sync_enabled. With the cloud upload switched on, this
+        // decides whether a queue row must first have been marked status='synced' by the LAN
+        // push (SyncQueueRepository): a single till has no LAN push, so it never would.
+        public static bool IsLanSyncConfigured(ConfigRepository config)
+        {
+            return IsOn(config.Get(SyncEnabledKey)) && !string.IsNullOrWhiteSpace(config.Get(HubShareKey));
+        }
 
         public static string GetOutboxPath(string hubSharePath)
         {

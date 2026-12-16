@@ -59,22 +59,24 @@ Optional flags:
    exist). If any orphans are found, the loader logs the count and
    sample keys and aborts with exit 1. Re-run with `--skip-orphans` to
    load anyway.
-2. **`SET session_replication_role = replica`** — disables FK enforcement
+2. **Empty-target check** — every table in `InitialLoader.LoadOrder` must
+   hold no rows in Postgres. If any does, the loader logs which tables,
+   changes nothing and exits 1 (it never truncates or merges).
+3. **`SET session_replication_role = replica`** — disables FK enforcement
    on the Postgres session so child rows can land before parents on the
    wire.
-3. **For each table in `InitialLoader.LoadOrder`:**
+4. **For each table in `InitialLoader.LoadOrder`:**
    - Read all rows from local SQLite via `RowMapper.FromReader` (applies
      the same type conversions as the steady-state worker)
-   - `TRUNCATE {table} CASCADE` on Postgres (idempotent re-runs)
    - Ship in batches of 1,000 via parameterised `INSERT ... ON CONFLICT
      DO UPDATE` (same `UpsertSqlBuilder` used by `GenericSink`)
    - Record SQLite row count vs Postgres row count
-4. **`SET session_replication_role = origin`** — re-enables FK
+5. **`SET session_replication_role = origin`** — re-enables FK
    enforcement.
-5. **Parity report** — log per-table SQLite vs Postgres row counts; exit
+6. **Parity report** — log per-table SQLite vs Postgres row counts; exit
    1 if any mismatch.
-6. **Apply `Sql/constraints.sql`** (skipped with `--skip-constraints`,
-   or when parity step 5 has any mismatch). Adds the strict FK
+7. **Apply `Sql/constraints.sql`** (skipped with `--skip-constraints`,
+   or when parity step 6 has any mismatch). Adds the strict FK
    constraints documented in that file. If a FK fails to apply, an
    orphan escaped step 1 — investigate the offending row and either
    clean the source or skip the offending constraint.
@@ -98,7 +100,8 @@ and ship them via the normal outbox path.
 
 ## Re-running the loader
 
-The loader truncates each table before loading, so re-runs are safe but
-will lose any rows that were upserted by the steady-state worker between
-loads. **Do not re-run the loader once the steady-state worker has
-started.**
+The loader only fills an EMPTY database: it refuses to run (and changes
+nothing) while any of its target tables holds rows, and it never
+truncates. A load that failed half-way therefore has to be cleared by hand
+before the next attempt. **Do not run the loader against a cloud the
+steady-state worker (or the website) has written to.**

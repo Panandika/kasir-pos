@@ -28,6 +28,10 @@ namespace Kasir.CloudSync.Tests.Outbox
             _reader = new OutboxReader(_db, _repo, _sink, NullLogger<OutboxReader>.Instance);
 
             Exec("INSERT INTO departments (dept_code, name) VALUES ('D1','Dept 1');");
+            // The multi-register (LAN) shape: only rows the LAN push marked 'synced' go to the cloud.
+            var config = new ConfigRepository(_db);
+            config.Set("sync_enabled", "true");
+            config.Set("sync_hub_share", "\\\\KASIR01\\kasir\\sync");
         }
 
         [TearDown]

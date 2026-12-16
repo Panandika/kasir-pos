@@ -10,6 +10,13 @@ namespace Kasir.Data.Repositories
         // holds a DIFFERENT sale under that journal_no, so nothing was written for the key.
         public const string JournalConflictMarker = "journal_conflict";
 
+        // last_error prefix of a sales row for a till receipt of ANOTHER register number (see
+        // MarkCloudForeignRegister): kept unsent, and read after every other pending row.
+        public const string ForeignRegisterMarker = "foreign_register";
+
+        // cloud_synced value of a row that was never meant for the cloud (see MarkCloudNotForUpload).
+        public const int CloudNotForUpload = 2;
+
         private readonly SqliteConnection _db;
 
         public SyncQueueRepository(SqliteConnection db)
@@ -47,10 +54,13 @@ namespace Kasir.Data.Repositories
                 SqlHelper.Param("@limit", limit));
         }
 
-        // Phase 6 cloud-sync reader: LAN must already be synced (status='synced')
-        // AND cloud must not yet be synced (cloud_synced=0). Preserves the plan's
-        // "LAN sync is authoritative" principle — the cloud worker never sees a
-        // row before its LAN peers have.
+        // Phase 6 cloud-sync reader: LAN must already be synced (status='synced') AND cloud
+        // must not yet be synced (cloud_synced=0). Preserves the plan's "LAN sync is
+        // authoritative" principle: the cloud worker never sees a row before its LAN peers
+        // have. Only with the cloud upload switched on (SyncConfig.CloudUploadEnabledKey) on
+        // a till without LAN sync (SyncConfig.IsLanSyncConfigured) is the status condition
+        // dropped: a single till has no LAN push, so nothing would ever set status='synced'.
+        // Read from config on every call.
         public List<SyncQueueEntry> GetPendingCloud(int limit)
         {
             return QueryPendingCloud(limit, null, true);
@@ -84,10 +94,11 @@ namespace Kasir.Data.Repositories
             };
             string tableFilter = TableFilter(tables, parameters);
             string conflictFilter = includeConflicts ? "" : " AND (last_error IS NULL OR last_error NOT LIKE @conflict)";
+            parameters.Add(SqlHelper.Param("@foreign", ForeignRegisterMarker + "%"));
             return SqlHelper.Query(_db,
                 @"SELECT * FROM sync_queue
-                  WHERE cloud_synced = 0 AND status = 'synced'" + tableFilter + conflictFilter + @"
-                  ORDER BY CASE WHEN last_error LIKE @conflict THEN 1 ELSE 0 END, id ASC LIMIT @limit",
+                  WHERE cloud_synced = 0" + LanSyncedFilter() + tableFilter + conflictFilter + @"
+                  ORDER BY CASE WHEN last_error LIKE @conflict OR last_error LIKE @foreign THEN 1 ELSE 0 END, id ASC LIMIT @limit",
                 MapEntry,
                 parameters.ToArray());
         }
@@ -110,10 +121,19 @@ namespace Kasir.Data.Repositories
             string tableFilter = TableFilter(tables, parameters);
             return SqlHelper.Query(_db,
                 @"SELECT * FROM sync_queue
-                  WHERE cloud_synced = 0 AND status = 'synced' AND last_error LIKE @conflict AND id > @after" + tableFilter + @"
+                  WHERE cloud_synced = 0" + LanSyncedFilter() + " AND last_error LIKE @conflict AND id > @after" + tableFilter + @"
                   ORDER BY id ASC LIMIT @limit",
                 MapEntry,
                 parameters.ToArray());
+        }
+
+        // " AND status = 'synced'" (always, unless the cloud upload is on for a single till), else "".
+        private string LanSyncedFilter()
+        {
+            var config = new ConfigRepository(_db);
+            return Kasir.Sync.SyncConfig.IsCloudUploadEnabled(config) && !Kasir.Sync.SyncConfig.IsLanSyncConfigured(config)
+                ? ""
+                : " AND status = 'synced'";
         }
 
         // " AND table_name IN (@t0, @t1 ...)" (parameters added), or "" for no table filter.
@@ -170,17 +190,19 @@ namespace Kasir.Data.Repositories
 
         // Phase 6 cloud-sync writer: invoked only after PostgresSink confirms the row
         // landed in Supabase. Independent of MarkSynced; the two flags never conflict.
-        // An upload-guard refusal note (JournalConflictMarker) is cleared: the row did reach the
-        // cloud, so it is no longer a conflict. Any other last_error is left as it was.
+        // An upload-guard refusal note (JournalConflictMarker) or an another-register note
+        // (ForeignRegisterMarker) is cleared: the row did reach the cloud, so neither holds any
+        // more. Any other last_error is left as it was.
         public void MarkCloudSynced(long id)
         {
             SqlHelper.ExecuteNonQuery(_db,
                 @"UPDATE sync_queue SET cloud_synced = 1,
                   cloud_synced_at = datetime('now','localtime'),
-                  last_error = CASE WHEN last_error LIKE @conflict THEN NULL ELSE last_error END
+                  last_error = CASE WHEN last_error LIKE @conflict OR last_error LIKE @foreign THEN NULL ELSE last_error END
                   WHERE id = @id",
                 SqlHelper.Param("@id", id),
-                SqlHelper.Param("@conflict", JournalConflictMarker + "%"));
+                SqlHelper.Param("@conflict", JournalConflictMarker + "%"),
+                SqlHelper.Param("@foreign", ForeignRegisterMarker + "%"));
         }
 
         // Upload guard refusal (cloud holds a different sale under this journal_no): the row
@@ -193,6 +215,44 @@ namespace Kasir.Data.Repositories
                 "UPDATE sync_queue SET last_error = @error WHERE id = @id",
                 SqlHelper.Param("@id", id),
                 SqlHelper.Param("@error", JournalConflictMarker + ": " + reason));
+        }
+
+        // A till receipt written under another register number (KLR-<other>-...): it may well be
+        // THIS till's own sale from before a hand edit of register_id, so it is neither uploaded
+        // nor dropped. The row stays cloud_synced = 0 (counted as unsent, picked up again if
+        // register_id is set back) and only last_error records why; the reader puts such rows
+        // after every other pending row so a pile of them cannot starve the sales behind.
+        public void MarkCloudForeignRegister(long id, string reason)
+        {
+            SqlHelper.ExecuteNonQuery(_db,
+                "UPDATE sync_queue SET last_error = @error WHERE id = @id",
+                SqlHelper.Param("@id", id),
+                SqlHelper.Param("@error", ForeignRegisterMarker + ": " + reason));
+        }
+
+        // A row the cloud uploader must never send (a legacy journal that is not a till receipt
+        // at all): cloud_synced = CloudNotForUpload. It leaves every "unsent" count and the
+        // pending reader (both look at cloud_synced = 0) but is kept with the reason in
+        // last_error; it is not marked as uploaded, so cloud_synced_at stays empty.
+        public void MarkCloudNotForUpload(long id, string reason)
+        {
+            SqlHelper.ExecuteNonQuery(_db,
+                "UPDATE sync_queue SET cloud_synced = @state, last_error = @error WHERE id = @id",
+                SqlHelper.Param("@id", id),
+                SqlHelper.Param("@state", CloudNotForUpload),
+                SqlHelper.Param("@error", "not_for_upload: " + reason));
+        }
+
+        // Rows waiting for the cloud: cloud_synced = 0, optionally only for the given tables (the
+        // tables the cloud uploader ships; null = every table). Rows marked not for upload
+        // (MarkCloudNotForUpload) are not waiting for anything and are not counted.
+        public long CountCloudUnsent(IReadOnlyCollection<string> tables)
+        {
+            var parameters = new List<SqliteParameter>();
+            string tableFilter = TableFilter(tables, parameters);
+            return SqlHelper.ExecuteScalar<long>(_db,
+                "SELECT COUNT(*) FROM sync_queue WHERE cloud_synced = 0" + tableFilter,
+                parameters.ToArray());
         }
 
         // Sales currently refused by the upload guard (distinct journal_no still unsent).

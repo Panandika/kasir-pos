@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Kasir.CloudSync.Hosting;
 using Kasir.CloudSync.Outbox;
 using Kasir.CloudSync.Pull;
 using Kasir.CloudSync.Push;
@@ -322,7 +323,7 @@ namespace Kasir.CloudSync
     // our own, and the sales upload guard still protects the cloud's sales if a number was
     // somehow reissued. Holding every push back after a transient outage would only
     // stall the till.
-    internal sealed class CloudSyncWorker : BackgroundService
+    internal class CloudSyncWorker : BackgroundService
     {
         private readonly ILogger<CloudSyncWorker> _logger;
         private readonly CloudSyncConfig _cfg;
@@ -330,7 +331,6 @@ namespace Kasir.CloudSync
         private readonly WatermarkPusher _watermarkPusher;
         private readonly IPullService _pullService;
         private readonly CloudCounterReconciler _reconciler;
-        private int _consecutiveFailures;
         private bool _reconcileDue = true;
 
         public CloudSyncWorker(
@@ -353,35 +353,63 @@ namespace Kasir.CloudSync
         {
             _logger.LogInformation("CloudSync worker started (outbox tables: {Tables})",
                 _outboxRouter.AllowedTables == null ? "*" : string.Join(",", _outboxRouter.AllowedTables));
+            // UploadLoop logs a failed tick, backs off (at most a minute) and goes on; only a stop
+            // request ends it. A register_id that is not a number cannot fix itself: it waits the
+            // long calm interval instead of failing every minute. A tick that THROWS is survived
+            // only with the cloud upload switch on; off, it ends the worker as it always did.
+            // Inside the POS (RunsInsideThePos) a throwing tick is always survived, and the loop
+            // ends cleanly, with a log line, once the switch is read as off.
+            _switchLastKnown = RunsInsideThePos;
+            await UploadLoop.RunAsync(
+                TickAsync,
+                () => _reconciler.LastErrorIsPermanent && !_reconciler.CoversCurrentRegister,
+                _cfg.PollIntervalSeconds,
+                _logger,
+                stoppingToken,
+                surviveTickException: RunsInsideThePos ? () => true : CloudUploadSwitchOn,
+                stopWhen: RunsInsideThePos ? SwitchWasTurnedOff : (Func<bool>)null).ConfigureAwait(false);
+            _logger.LogInformation("CloudSync worker stopped cleanly");
+        }
+
+        // True when this worker runs inside the POS (CloudUploadHost sets it before the start;
+        // the host only starts it with the switch on). False for the standalone worker.
+        internal bool RunsInsideThePos { get; set; }
+
+        private bool _switchLastKnown;
+        private bool _switchUnreadableLogged;
+
+        // The cloud upload switch as last read. A read that fails (a SQLite lock beyond its
+        // timeout) keeps the last known value instead of throwing into the loop: the decision to
+        // survive a throwing tick must not depend on a fresh read that can throw as well.
+        private bool CloudUploadSwitchOn()
+        {
             try
             {
-                while (!stoppingToken.IsCancellationRequested)
-                {
-                    bool tickOk = await TickAsync(stoppingToken).ConfigureAwait(false);
-                    if (tickOk)
-                        _consecutiveFailures = 0;
-                    else
-                        _consecutiveFailures++;
-
-                    var delay = BackoffPolicy.Delay(_consecutiveFailures,
-                        _cfg.PollIntervalSeconds > 0 ? _cfg.PollIntervalSeconds : BackoffPolicy.DefaultBaseIntervalSeconds);
-                    if (_consecutiveFailures > 0)
-                        _logger.LogWarning(
-                            "Tick failed ({N} consecutive); backing off {Delay}",
-                            _consecutiveFailures, delay);
-                    await Task.Delay(delay, stoppingToken).ConfigureAwait(false);
-                }
+                _switchLastKnown = _watermarkPusher.CloudUploadEnabled;
+                _switchUnreadableLogged = false;
             }
-            catch (OperationCanceledException)
+            catch (Exception ex)
             {
-                // Expected on shutdown
+                if (!_switchUnreadableLogged)
+                    _logger.LogWarning(ex, "Reading {Key} failed; carrying on with its last known value ({Value})",
+                        Kasir.Sync.SyncConfig.CloudUploadEnabledKey, _switchLastKnown ? "on" : "off");
+                _switchUnreadableLogged = true;
             }
-            _logger.LogInformation("CloudSync worker stopped cleanly");
+            return _switchLastKnown;
+        }
+
+        private bool SwitchWasTurnedOff()
+        {
+            if (CloudUploadSwitchOn()) return false;
+            _logger.LogWarning(
+                "{Key} was turned off: the uploader inside the POS stops now. Turn it on and restart the POS to start it again",
+                Kasir.Sync.SyncConfig.CloudUploadEnabledKey);
+            return true;
         }
 
         // One pass: reconcile (when due) -> outbox -> stock_movements -> shifts -> pull.
         // True when every step succeeded.
-        internal async Task<bool> TickAsync(CancellationToken ct)
+        internal virtual async Task<bool> TickAsync(CancellationToken ct)
         {
             bool ok = true;
 
@@ -440,8 +468,31 @@ namespace Kasir.CloudSync
             // Rows issued while register_id was present but invalid: their own read position.
             ok &= await PushAsync(WatermarkPusher.StockMovementsTable, WatermarkPusher.StockMovementsUnregisteredWatermarkKey, ct)
                 .ConfigureAwait(false);
+            // Movements the till wrote for website requests (ids >= 5e9: receipts, returns, counts):
+            // only with cloud_upload_enabled AND cloud_push_dashboard_movements on.
+            if (_watermarkPusher.DashboardMovementPushEnabled)
+                ok &= await PushAsync(WatermarkPusher.StockMovementsTable, WatermarkPusher.StockMovementsDashboardWatermarkKey, ct)
+                    .ConfigureAwait(false);
             ok &= await PushAsync(WatermarkPusher.ShiftsTable, WatermarkPusher.ShiftsWatermarkKey, ct)
                 .ConfigureAwait(false);
+
+            // Stock lines and shifts the cloud refused earlier (cloud_upload_enabled only): asked
+            // again, then re-keyed when the cloud really holds a different row. The re-keyed row
+            // goes up in the NEXT tick's pass.
+            if (_watermarkPusher.CloudUploadEnabled)
+            {
+                try
+                {
+                    var resolution = await _watermarkPusher.ResolveConflictsAsync(ct).ConfigureAwait(false);
+                    if (resolution.Failed) ok = false;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    ok = false;
+                    _logger.LogError(ex, "Conflict resolution step failed");
+                }
+            }
 
             try
             {

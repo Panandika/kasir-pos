@@ -19,12 +19,26 @@ namespace Kasir.Tests.Data.Repositories
     {
         private SqliteConnection _db;
         private SyncQueueRepository _repo;
+        private ConfigRepository _config;
 
+        // Every test below that is not in the single-till region describes the multi-register
+        // (LAN) behaviour, which must stay exactly as it was: a row is cloud-eligible only
+        // once the LAN push marked it status='synced'. (The cloud upload switch is on here:
+        // with LAN configured the switch makes no difference to the reader.)
         [SetUp]
         public void SetUp()
         {
             _db = TestDb.Create();
             _repo = new SyncQueueRepository(_db);
+            _config = new ConfigRepository(_db);
+            _config.Set(Kasir.Sync.SyncConfig.CloudUploadEnabledKey, "true");
+            ConfigureLan(true);
+        }
+
+        private void ConfigureLan(bool on)
+        {
+            _config.Set("sync_enabled", on ? "true" : "false");
+            _config.Set("sync_hub_share", on ? "\\\\KASIR01\\kasir\\sync" : "");
         }
 
         [TearDown]
@@ -334,6 +348,183 @@ namespace Kasir.Tests.Data.Repositories
             var act = () => cmd.ExecuteNonQuery();
             act.Should().Throw<SqliteException>()
                 .WithMessage("*CHECK constraint failed*");
+        }
+        // ---- single till: no LAN hub share is configured, cloud upload switched on ----
+
+        [Test]
+        public void SingleTill_PendingCloud_DoesNotRequireTheLanPush()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0002", "failed");
+            InsertRow("01", "sales", "KLR-01-2612-0003", "synced");
+            InsertRow("01", "sales", "KLR-01-2612-0004", "synced", cloudSynced: 1);
+
+            var rows = _repo.GetPendingCloud(10, new[] { "sales" });
+
+            rows.Select(e => e.RecordKey).Should().Equal(
+                "KLR-01-2612-0001", "KLR-01-2612-0002", "KLR-01-2612-0003");
+        }
+
+        [Test]
+        public void SingleTill_StillSkipsRowsAlreadySentToTheCloud_AndStillRespectsLimitAndOrder()
+        {
+            ConfigureLan(false);
+            for (int i = 1; i <= 5; i++) InsertRow("01", "sales", "KLR-01-2612-000" + i, "pending");
+            _repo.MarkCloudSynced(_repo.GetPendingCloud(1)[0].Id);
+
+            var rows = _repo.GetPendingCloud(3);
+
+            rows.Select(e => e.RecordKey).Should().Equal(
+                "KLR-01-2612-0002", "KLR-01-2612-0003", "KLR-01-2612-0004");
+        }
+
+        [Test]
+        public void SingleTill_RefusedRowsAreFoundWithoutTheLanPushToo()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0002", "pending");
+            _repo.MarkCloudConflict(_repo.GetPendingCloud(10)[0].Id, "x");
+
+            _repo.GetRefusedCloud(10, new[] { "sales" }, 0).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2612-0001");
+            _repo.GetPendingCloud(10, new[] { "sales" }, false).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2612-0002");
+        }
+
+        [TestCase(null, null)]
+        [TestCase("false", "\\\\KASIR01\\kasir\\sync")] // the seeded default share, LAN sync not switched on
+        [TestCase("true", "")]
+        [TestCase("true", "   ")]
+        [TestCase(null, "C:\\kasir\\sync")]
+        [TestCase("no", "C:\\kasir\\sync")]
+        public void NoLanSyncConfigured_MeansSingleTill(string enabled, string share)
+        {
+            using var db = TestDb.Create();
+            var cfg = new ConfigRepository(db);
+            using (var del = db.CreateCommand())
+            {
+                del.CommandText = "DELETE FROM config WHERE key IN ('sync_enabled', 'sync_hub_share')";
+                del.ExecuteNonQuery();
+            }
+            if (enabled != null) cfg.Set("sync_enabled", enabled);
+            if (share != null) cfg.Set("sync_hub_share", share);
+
+            Kasir.Sync.SyncConfig.IsLanSyncConfigured(cfg).Should().BeFalse();
+        }
+
+        [TestCase("true", "C:\\kasir\\sync")]
+        [TestCase("TRUE", "\\\\KASIR01\\kasir\\sync")]
+        [TestCase("1", "C:\\kasir\\sync")]
+        public void LanSyncOnWithAShare_IsMultiRegister(string enabled, string share)
+        {
+            using var db = TestDb.Create();
+            var cfg = new ConfigRepository(db);
+            cfg.Set("sync_enabled", enabled);
+            cfg.Set("sync_hub_share", share);
+
+            Kasir.Sync.SyncConfig.IsLanSyncConfigured(cfg).Should().BeTrue();
+        }
+
+        [Test]
+        public void CloudUploadOff_TheReaderStaysStrict_EvenWithoutLanSync()
+        {
+            // The behaviour before the cloud upload switch existed: only rows the LAN push marked.
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0002", "synced");
+            foreach (var off in new[] { null, "", "false", "0", "no" })
+            {
+                _config.Set(Kasir.Sync.SyncConfig.CloudUploadEnabledKey, off ?? "");
+                _repo.GetPendingCloud(10).Select(e => e.RecordKey).Should().Equal("KLR-01-2612-0002");
+            }
+            using (var del = _db.CreateCommand())
+            {
+                del.CommandText = "DELETE FROM config WHERE key = 'cloud_upload_enabled'";
+                del.ExecuteNonQuery();
+            }
+
+            _repo.GetPendingCloud(10).Select(e => e.RecordKey).Should().Equal("KLR-01-2612-0002");
+        }
+
+        [Test]
+        public void ARowMarkedNotForUpload_LeavesThePendingReaderAndTheUnsentCount_ButIsKept()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "GHIST-20260101", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            var legacy = _repo.GetPendingCloud(10).Single(e => e.RecordKey == "GHIST-20260101");
+
+            _repo.MarkCloudNotForUpload(legacy.Id, "journal not written by register 01");
+
+            _repo.GetPendingCloud(10).Select(e => e.RecordKey).Should().Equal("KLR-01-2612-0001");
+            _repo.GetRefusedCloud(10, new[] { "sales" }, 0).Should().BeEmpty();
+            using var cmd = _db.CreateCommand();
+            cmd.CommandText = "SELECT cloud_synced, cloud_synced_at, last_error FROM sync_queue WHERE record_key = 'GHIST-20260101'";
+            using var rd = cmd.ExecuteReader();
+            rd.Read().Should().BeTrue();
+            rd.GetInt32(0).Should().Be(SyncQueueRepository.CloudNotForUpload);
+            rd.IsDBNull(1).Should().BeTrue("it was never uploaded");
+            rd.GetString(2).Should().StartWith("not_for_upload: journal not written by register 01");
+        }
+
+        [Test]
+        public void ARowNotedAsAnotherRegistersSale_StaysUnsent_ButSortsBehindEveryOtherRow()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-02-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-02-2612-0002", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            var foreign = _repo.GetPendingCloud(10).Where(e => e.RecordKey.StartsWith("KLR-02-")).ToList();
+
+            foreach (var e in foreign) _repo.MarkCloudForeignRegister(e.Id, "journal " + e.RecordKey + " belongs to another register");
+
+            _repo.GetPendingCloud(10).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2612-0001", "KLR-02-2612-0001", "KLR-02-2612-0002"); // own first, noted rows last
+            _repo.GetPendingCloud(2).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2612-0001", "KLR-02-2612-0001"); // a short batch is not filled by noted rows first
+            _repo.CountCloudUnsent(new[] { "sales" }).Should().Be(3, "still waiting: nothing is dropped");
+            _repo.CountCloudJournalConflicts().Should().Be(0, "not an upload-guard refusal");
+            _repo.GetRefusedCloud(10, new[] { "sales" }, 0).Should().BeEmpty();
+        }
+
+        [Test]
+        public void MarkingARowUploaded_ClearsTheAnotherRegisterNote_ButKeepsAnyOtherError()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-02-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            var rows = _repo.GetPendingCloud(10);
+            var foreign = rows.Single(e => e.RecordKey == "KLR-02-2612-0001");
+            var other = rows.Single(e => e.RecordKey == "KLR-01-2612-0001");
+            _repo.MarkCloudForeignRegister(foreign.Id, "belongs to another register");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE sync_queue SET last_error = 'some other error' WHERE id = " + other.Id;
+                cmd.ExecuteNonQuery();
+            }
+
+            _repo.MarkCloudSynced(foreign.Id);
+            _repo.MarkCloudSynced(other.Id);
+
+            using var read = _db.CreateCommand();
+            read.CommandText = "SELECT record_key, last_error FROM sync_queue ORDER BY id";
+            using var rd = read.ExecuteReader();
+            rd.Read(); rd.GetString(0).Should().Be("KLR-02-2612-0001"); rd.IsDBNull(1).Should().BeTrue();
+            rd.Read(); rd.GetString(0).Should().Be("KLR-01-2612-0001"); rd.GetString(1).Should().Be("some other error");
+        }
+
+        [Test]
+        public void SwitchingLanOn_RestoresTheStrictGate_WithoutRestartingAnything()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            _repo.GetPendingCloud(10).Should().HaveCount(1);
+
+            ConfigureLan(true);
+
+            _repo.GetPendingCloud(10).Should().BeEmpty("a LAN till waits for its LAN push again");
         }
     }
 }

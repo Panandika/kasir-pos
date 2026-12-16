@@ -61,8 +61,10 @@ namespace Kasir.CloudSync.Tests.E2E
             await using var pg = new NpgsqlConnection(_baseConn);
             await pg.OpenAsync();
             await ExecAsync(pg, $"CREATE SCHEMA {_schema};");
-            foreach (var t in new[] { "sales", "stock_movements", "shifts" })
+            foreach (var t in new[] { "stock_movements", "shifts" })
                 await ExecAsync(pg, $"SET search_path TO {_schema}; " + File.ReadAllText(Path.Combine(sqlDir, t + ".sql")) + " RESET search_path;");
+            // A sale can upload its lines too: sales + sale_items with the cloud's id default.
+            await CloudSaleTables.CreateAsync(pg, _schema, withForeignKeys: false);
             // The dashboard's store_settings (migration 0021): jsonb value.
             await ExecAsync(pg, $"CREATE TABLE {_schema}.store_settings (key text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());");
 

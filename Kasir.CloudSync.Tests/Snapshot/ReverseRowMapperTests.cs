@@ -201,5 +201,134 @@ namespace Kasir.CloudSync.Tests.Snapshot
             Action act = () => ReverseRowMapper.FromReaderCore(mapping, null);
             act.Should().Throw<ArgumentNullException>();
         }
+        // ---- quantity scale: the cloud stores sale_items.quantity x100, the till plain units ----
+
+        private static DataTableReader SaleItemRow(long id, string journalNo, long cloudQuantity)
+        {
+            return MakeReader(new[]
+            {
+                ("id", typeof(long), (object)id),
+                ("journal_no", typeof(string), (object)journalNo),
+                ("quantity", typeof(long), (object)cloudQuantity),
+                ("value", typeof(long), (object)1500000L),
+            });
+        }
+
+        private static TableMapping SaleItemsLike() => new TableMapping("sale_items", new[]
+        {
+            new ColumnMapping("id", ColumnKind.BigintQty, isPrimaryKey: true),
+            new ColumnMapping("journal_no", ColumnKind.Text),
+            new ColumnMapping("quantity", ColumnKind.BigintQty),
+            new ColumnMapping("value", ColumnKind.BigintMoney),
+        });
+
+        [TestCase(200L, 2L)]
+        [TestCase(100L, 1L)]
+        [TestCase(0L, 0L)]
+        [TestCase(-300L, -3L)]
+        [TestCase(1200000L, 12000L)]
+        public void SaleItems_quantity_is_divided_by_100_for_the_till(long cloud, long expectedUnits)
+        {
+            using var reader = SaleItemRow(1_000_000_000_001L, "KLR-01-2612-0001", cloud);
+
+            var result = ReverseRowMapper.FromReaderCore(SaleItemsLike(), reader);
+
+            result["quantity"].Should().Be(expectedUnits);
+            result["value"].Should().Be(1500000L, "money is x100 on both sides, never rescaled");
+            result["id"].Should().Be(1_000_000_000_001L, "a 64-bit cloud id survives the trip");
+        }
+
+        [TestCase(250L)]
+        [TestCase(1L)]
+        [TestCase(-50L)]
+        [TestCase(199L)]
+        public void SaleItems_quantity_that_is_not_a_multiple_of_100_fails_loudly(long cloud)
+        {
+            using var reader = SaleItemRow(1_000_000_000_007L, "KLR-01-2612-0009", cloud);
+
+            Action act = () => ReverseRowMapper.FromReaderCore(SaleItemsLike(), reader);
+
+            act.Should().Throw<QuantityScaleException>()
+                .Which.Message.Should().Contain("KLR-01-2612-0009").And.Contain("1000000000007").And.Contain(cloud.ToString());
+        }
+
+        // Legacy (non-till) journals: a quantity that is not a whole number of units is rounded
+        // to the nearest unit, half away from zero, at least 1 when it was positive.
+        [TestCase("GHIST-20260101", 650L, 7L)]
+        [TestCase("GHIST-20260101", 750L, 8L)]
+        [TestCase("GHIST-20260101", 450L, 5L)]
+        [TestCase("GHIST-20260101", 950L, 10L)]
+        [TestCase("GHIST-20260101", 50L, 1L)]
+        [TestCase("GHIST-20260101", 40L, 1L)]
+        [TestCase("GHIST-20260101", 1L, 1L)]
+        [TestCase("GHIST-20260101", 149L, 1L)]
+        [TestCase("GHIST-20260101", 150L, 2L)]
+        [TestCase("GHIST-20260101", -650L, -7L)]
+        [TestCase("GHIST-20260101", -50L, -1L)]
+        [TestCase("GHIST-20260101", -40L, 0L)]
+        [TestCase("GSMRY-0001", 250L, 3L)]
+        [TestCase("", 250L, 3L)]
+        public void SaleItems_legacy_journal_quantity_that_is_not_whole_is_rounded(string journal, long cloud, long expectedUnits)
+        {
+            using var reader = SaleItemRow(42L, journal, cloud);
+
+            var result = ReverseRowMapper.FromReaderCore(SaleItemsLike(), reader);
+
+            result["quantity"].Should().Be(expectedUnits);
+        }
+
+        [Test]
+        public void SaleItems_legacy_rounding_is_counted_once_per_row_and_the_whole_ones_are_not()
+        {
+            var tally = new LegacyRoundingTally();
+            foreach (var (journal, cloud) in new[] { ("GHIST-1", 650L), ("GHIST-2", 300L), ("GHIST-3", 50L) })
+            {
+                using var reader = SaleItemRow(7L, journal, cloud);
+                ReverseRowMapper.FromReaderCore(SaleItemsLike(), reader, tally);
+            }
+
+            tally.Rows.Should().Be(2, "300 is a whole number of units");
+            tally.FirstJournal.Should().Be("GHIST-1");
+            tally.FirstCloudQuantity.Should().Be(650L);
+            tally.FirstUnits.Should().Be(7L);
+        }
+
+        [TestCase("KLR-01-2612-0009", 650L)]
+        [TestCase("KLR-02-2612-0009", 50L)]
+        [TestCase("KLR-99-2612-0001", 1L)]
+        public void SaleItems_till_journal_with_a_non_whole_quantity_still_fails_loudly(string journal, long cloud)
+        {
+            var tally = new LegacyRoundingTally();
+            using var reader = SaleItemRow(9L, journal, cloud);
+
+            Action act = () => ReverseRowMapper.FromReaderCore(SaleItemsLike(), reader, tally);
+
+            act.Should().Throw<QuantityScaleException>().Which.Message.Should().Contain(journal);
+            tally.Rows.Should().Be(0);
+        }
+
+        [Test]
+        public void Other_tables_quantity_columns_are_not_rescaled()
+        {
+            using var reader = MakeReader(new[] { ("quantity", typeof(long), (object)250L) });
+            var mapping = new TableMapping("purchase_items", new[] { new ColumnMapping("quantity", ColumnKind.BigintQty) });
+
+            ReverseRowMapper.FromReaderCore(mapping, reader)["quantity"].Should().Be(250L);
+        }
+
+        [Test]
+        public void SaleItems_NULL_quantity_stays_null()
+        {
+            using var reader = MakeReader(new[]
+            {
+                ("id", typeof(long), (object)1L),
+                ("journal_no", typeof(string), (object)"J"),
+                ("quantity", typeof(long), (object)null),
+                ("value", typeof(long), (object)0L),
+            });
+
+            ReverseRowMapper.FromReaderCore(SaleItemsLike(), reader)["quantity"].Should().BeNull();
+        }
+
     }
 }
