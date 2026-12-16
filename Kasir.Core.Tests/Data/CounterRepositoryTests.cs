@@ -134,5 +134,37 @@ namespace Kasir.Tests.Data
 
             numbers.Count.Should().Be(100);
         }
+    
+        // Step 0 safety: a restored till (or one that learns the cloud already holds higher
+        // receipt numbers) raises its counter so it never reissues a number. Only upward.
+        [Test]
+        public void RaiseTo_RaisesTheCounter_AndTheNextNumberIsOneAbove()
+        {
+            _repo.GetNext("KLR", "01"); // counter = 1
+
+            _repo.RaiseTo("KLR", "01", 41).Should().BeTrue();
+
+            _repo.GetNext("KLR", "01").Should().EndWith("-0042");
+        }
+
+        [Test]
+        public void RaiseTo_NeverLowersTheCounter()
+        {
+            _repo.RaiseTo("KLR", "01", 50);
+
+            _repo.RaiseTo("KLR", "01", 10).Should().BeFalse();
+            _repo.RaiseTo("KLR", "01", 50).Should().BeFalse("equal is not a raise");
+
+            _repo.NextValue("KLR", "01").Should().Be(51);
+        }
+
+        [Test]
+        public void RaiseTo_CreatesTheCounterRowWhenMissing_PerRegister()
+        {
+            _repo.RaiseTo("KLR", "07", 5);
+
+            _repo.NextValue("KLR", "07").Should().Be(6);
+            _repo.NextValue("KLR", "08").Should().Be(1, "other registers are untouched");
+        }
     }
 }

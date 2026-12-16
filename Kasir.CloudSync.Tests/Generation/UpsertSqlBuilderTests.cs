@@ -87,6 +87,19 @@ namespace Kasir.CloudSync.Tests.Generation
         }
 
         [Test]
+        public void Sales_Upload_Guard_Updates_Only_The_Same_Sale_And_Returns_The_Key()
+        {
+            var sql = UpsertSqlBuilder.Build(TableMappings.Sales, 1,
+                Kasir.CloudSync.Outbox.OutboxRouter.SaleIdentityColumns,
+                TableMappings.Sales.PrimaryKeyColumns[0]);
+
+            sql.Should().Contain("ON CONFLICT (journal_no) DO UPDATE SET");
+            sql.Should().Contain(" WHERE sales.doc_date IS NOT DISTINCT FROM EXCLUDED.doc_date"
+                + " AND sales.total_value IS NOT DISTINCT FROM EXCLUDED.total_value");
+            sql.Should().EndWith(" RETURNING journal_no;");
+        }
+
+        [Test]
         public void Unguarded_Build_Is_Unchanged()
         {
             UpsertSqlBuilder.Build(TableMappings.StockMovements, 1)

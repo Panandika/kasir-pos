@@ -30,30 +30,59 @@ namespace Kasir.CloudSync.Push
     //   WP-04, reserved range OB-13) and are never pushed back (circular flow, PV-3).
     // - stock_movements rows with qty_in = qty_out = 0 carry no stock and are skipped.
     // - A stock_movements id already held in the cloud by a DIFFERENT row (a legacy
-    //   32-bit row-hash id equal to a POS rowid) is not overwritten: the upsert only
-    //   updates a row whose journal_no / product_code / movement_type match. Refused
-    //   ids are logged and kept in config (cloud_push_conflicts_stock_movements) so
-    //   they can be reconciled; the watermark still moves past them so one collision
-    //   cannot stall the push forever.
+    //   32-bit row-hash id equal to a POS rowid, or a reissued id after a stale restore)
+    //   is not overwritten: the upsert only updates a row that is the same movement:
+    //   journal_no, product_code, movement_type, doc_date, qty_in and qty_out all match.
+    //   The ledger is insert-only (nothing UPDATEs stock_movements), so a re-send of one
+    //   movement always carries the same values and matches; a different movement under
+    //   the same id does not. Refused ids are logged and kept in config
+    //   (cloud_push_conflicts_stock_movements, newest 500); they are NOT retried and NOT
+    //   re-keyed, and the watermark still moves past them so one collision cannot stall
+    //   the push forever.
+    // - Only ids this till may push are read, in two passes with their OWN watermarks:
+    //     main pass (StockMovementsWatermarkKey): legacy ids (<= PosIdRange.Base) and this
+    //       register's own sub-range;
+    //     unregistered-band pass (StockMovementsUnregisteredWatermarkKey): ids above every
+    //       register's range, issued while config register_id was present but not 0..99.
+    //   The band sits ABOVE all register ranges, so sharing one watermark would lift it past
+    //   this register's own next ids the moment a band row was pushed (or restored), and
+    //   those ids would never be read again. Rows of OTHER registers' sub-ranges (a snapshot
+    //   restore carries them) are already in the cloud and are never pushed from here.
     // - Shifts change after insert (closed_at, closing cash). A shift pushed while
     //   open is remembered (cloud_push_open_shifts) and re-pushed every tick until it
-    //   has been pushed closed.
+    //   has been pushed closed. The cloud key is (register_id, id); a shift is only
+    //   written over an existing cloud row when it is the same shift (opened_at and
+    //   cashier_id match: neither changes after the shift is opened, CloseShift only
+    //   touches status / closed_at / closing_cash / expected_cash / cash_variance). A
+    //   different shift under the same key (a restored till restarting its ids) is
+    //   refused, remembered in cloud_push_conflicts_shifts, and not re-sent.
     public class WatermarkPusher
     {
         public const string StockMovementsTable = "stock_movements";
         public const string ShiftsTable = "shifts";
 
         public const string StockMovementsWatermarkKey = "cloud_push_wm_stock_movements";
+        // Own watermark for the unregistered band (see the header): same table, same
+        // guarded upsert, a separate read position.
+        public const string StockMovementsUnregisteredWatermarkKey = "cloud_push_wm_stock_movements_unreg";
         public const string ShiftsWatermarkKey = "cloud_push_wm_shifts";
         public const string OpenShiftsKey = "cloud_push_open_shifts";
         public const string ConflictsKey = "cloud_push_conflicts_stock_movements";
+        public const string ShiftConflictsKey = "cloud_push_conflicts_shifts";
 
         // Cap on remembered conflict ids so the config value cannot grow unbounded.
         internal const int MaxRememberedConflicts = 500;
 
-        // Same logical movement: used to refuse overwriting a different cloud row.
+        // Same logical movement: used to refuse overwriting a different cloud row. doc_date,
+        // qty_in and qty_out are part of it so that a movement reissued under an id and
+        // journal the cloud already holds for a real, different movement (a restored till
+        // selling before its first reconcile) is refused, not matched and overwritten.
         internal static readonly IReadOnlyList<string> MovementIdentityColumns =
-            new[] { "journal_no", "product_code", "movement_type" };
+            new[] { "journal_no", "product_code", "movement_type", "doc_date", "qty_in", "qty_out" };
+
+        // Same logical shift: fixed when the shift is opened.
+        internal static readonly IReadOnlyList<string> ShiftIdentityColumns =
+            new[] { "opened_at", "cashier_id" };
 
         private readonly SqliteConnection _db;
         private readonly IMirrorSink _sink;
@@ -128,9 +157,24 @@ namespace Kasir.CloudSync.Push
             long maxSeen = wm;
             using (var cmd = _db.CreateCommand())
             {
+                string eligible;
+                if (watermarkKey == StockMovementsUnregisteredWatermarkKey)
+                {
+                    eligible = "id > @unregLo";
+                    cmd.Parameters.AddWithValue("@unregLo", PosIdRange.UnregisteredLo);
+                }
+                else
+                {
+                    // This register's sub-range; (0, 0) = empty when register_id is not 0..99.
+                    PosIdRange.TryForRegister(_config.Get("register_id") ?? PosIdRange.DefaultRegisterId, out long lo, out long hi);
+                    eligible = "(id <= @posBase OR (id > @lo AND id <= @hi))";
+                    cmd.Parameters.AddWithValue("@posBase", PosIdRange.Base);
+                    cmd.Parameters.AddWithValue("@lo", lo);
+                    cmd.Parameters.AddWithValue("@hi", hi);
+                }
                 cmd.CommandText =
                     @"SELECT * FROM stock_movements
-                      WHERE id > @wm AND id < @floor
+                      WHERE id > @wm AND id < @floor AND " + eligible + @"
                         AND (qty_in <> 0 OR qty_out <> 0)
                       ORDER BY id ASC
                       LIMIT @batch";
@@ -184,7 +228,7 @@ namespace Kasir.CloudSync.Push
                 _logger?.LogError(
                     "stock_movements ids already held in the cloud by a different movement, NOT pushed: {Ids}",
                     string.Join(",", result.Conflicts));
-                RememberConflicts(result.Conflicts);
+                RememberConflicts(ConflictsKey, result.Conflicts);
             }
 
             WriteWatermark(watermarkKey, maxSeen);
@@ -252,9 +296,11 @@ namespace Kasir.CloudSync.Push
                 return result;
             }
 
+            IReadOnlyCollection<long> written;
             try
             {
-                await _sink.UpsertAsync(mapping, byId.Values.ToList(), ct).ConfigureAwait(false);
+                written = await _sink.UpsertMatchingAsync(
+                    mapping, byId.Values.ToList(), ShiftIdentityColumns, "id", ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -268,19 +314,34 @@ namespace Kasir.CloudSync.Push
                 return result;
             }
 
+            // A shift the cloud holds as a DIFFERENT shift under the same (register_id, id) was
+            // not written. It is remembered and dropped from the open set: re-sending it
+            // every tick would only be refused again.
+            var writtenSet = new HashSet<long>(written);
+            foreach (long id in byId.Keys)
+                if (!writtenSet.Contains(id)) result.Conflicts.Add(id);
+            if (result.Conflicts.Count > 0)
+            {
+                _logger?.LogError(
+                    "shifts already held in the cloud as a different shift under the same (register_id, id), NOT pushed: {Ids}",
+                    string.Join(",", result.Conflicts));
+                RememberConflicts(ShiftConflictsKey, result.Conflicts);
+            }
+
             var nextOpen = new SortedSet<long>();
             foreach (var kv in byId)
             {
+                if (!writtenSet.Contains(kv.Key)) continue;
                 var status = kv.Value.TryGetValue("status", out var s) ? s as string : null;
                 if (!string.Equals(status, "C", StringComparison.Ordinal)) nextOpen.Add(kv.Key);
             }
             WriteIdSet(OpenShiftsKey, nextOpen);
             WriteWatermark(watermarkKey, maxSeen);
 
-            result.Pushed = byId.Count;
+            result.Pushed = byId.Count - result.Conflicts.Count;
             result.WatermarkAfter = maxSeen;
             _logger?.LogInformation("Cloud-pushed {Count} shifts ({Open} still open; watermark {From} -> {To})",
-                byId.Count, nextOpen.Count, wm, maxSeen);
+                result.Pushed, nextOpen.Count, wm, maxSeen);
             return result;
         }
 
@@ -318,13 +379,13 @@ namespace Kasir.CloudSync.Push
             _config.Set(key, string.Join(",", ids.Select(i => i.ToString(CultureInfo.InvariantCulture))));
         }
 
-        private void RememberConflicts(IEnumerable<long> ids)
+        private void RememberConflicts(string key, IEnumerable<long> ids)
         {
-            var all = ReadIdSet(ConflictsKey);
+            var all = ReadIdSet(key);
             foreach (var id in ids) all.Add(id);
             // Keep the newest (highest) ids if over the cap.
             var kept = all.Count > MaxRememberedConflicts ? all.Skip(all.Count - MaxRememberedConflicts) : all;
-            WriteIdSet(ConflictsKey, kept.ToList());
+            WriteIdSet(key, kept.ToList());
         }
 
         private static TableMapping WithBigintId(TableMapping source)

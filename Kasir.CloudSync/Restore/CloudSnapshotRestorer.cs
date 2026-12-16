@@ -200,8 +200,9 @@ namespace Kasir.CloudSync.Restore
 
                 // Step 6b: make the register usable. Snapshots carry no users/roles/
                 // config/counters (the cloud mirror has none), so seed the defaults and
-                // stamp this register's number. Must run before the validator, which
-                // rejects a database without an active user.
+                // stamp this register's number, then raise the receipt counter and push
+                // watermarks to what the snapshot already holds (RestoreSelfHeal). Must run
+                // before the validator, which rejects a database without an active user.
                 PrepareRestoredDatabase(tmpPath, pairedRegisterId, summary);
 
                 // Step 7: DatabaseValidator
@@ -419,6 +420,9 @@ namespace Kasir.CloudSync.Restore
                     DbConnection.SetRegisterId(conn, reg);
                     summary.RegisterId = reg;
                 }
+                // The snapshot holds this register's sales and movements but no counters or
+                // push watermarks: raise them so nothing already pushed is reissued or re-sent.
+                RestoreSelfHeal.Apply(conn);
             }
             catch (Exception ex)
             {

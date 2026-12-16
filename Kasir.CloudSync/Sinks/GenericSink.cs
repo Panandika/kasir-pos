@@ -65,6 +65,46 @@ namespace Kasir.CloudSync.Sinks
             return written;
         }
 
+        public async Task<IReadOnlyCollection<string>> UpsertGuardedAsync(
+            TableMapping mapping,
+            IReadOnlyCollection<IDictionary<string, object>> rows,
+            IReadOnlyList<string> identityColumns,
+            CancellationToken ct)
+        {
+            var refused = new List<string>();
+            if (rows == null || rows.Count == 0) return refused;
+            if (mapping.PrimaryKeyColumns.Count != 1)
+                throw new ArgumentException("UpsertGuardedAsync needs a single-column primary key: " + mapping.TableName, nameof(mapping));
+            if (identityColumns == null || identityColumns.Count == 0)
+                throw new ArgumentException("identityColumns required", nameof(identityColumns));
+
+            rows = RowDedup.ByPrimaryKey(mapping, rows);
+            string keyColumn = mapping.PrimaryKeyColumns[0];
+
+            await using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+
+            // One INSERT ... ON CONFLICT DO UPDATE ... WHERE <same record> RETURNING key:
+            // the comparison runs against the conflicting row under its lock, so it cannot
+            // race another writer. A key missing from RETURNING was refused.
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = UpsertSqlBuilder.Build(mapping, rows.Count, identityColumns, keyColumn);
+            BindParameters(cmd, mapping, rows);
+
+            var written = new HashSet<string>(StringComparer.Ordinal);
+            await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                    written.Add(Convert.ToString(reader.GetValue(0)));
+            }
+            foreach (var row in rows)
+            {
+                string key = Convert.ToString(row[keyColumn]);
+                if (!written.Contains(key)) refused.Add(key);
+            }
+            return refused;
+        }
+
         internal static void BindParameters(
             NpgsqlCommand cmd,
             TableMapping mapping,

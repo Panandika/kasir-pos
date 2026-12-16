@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Kasir.CloudSync.Outbox;
 using Kasir.CloudSync.Pull;
 using Kasir.CloudSync.Push;
+using Kasir.CloudSync.Reconcile;
 using Kasir.CloudSync.Sinks;
 using Kasir.Data.Repositories;
 using Microsoft.Data.Sqlite;
@@ -120,6 +121,12 @@ namespace Kasir.CloudSync
                 sp.GetRequiredService<SqliteConnection>(),
                 sp.GetRequiredService<IMirrorSink>(),
                 sp.GetRequiredService<ILogger<WatermarkPusher>>()));
+            services.AddSingleton<ICloudCounterSource>(sp =>
+                new PostgresCloudCounterSource(sp.GetRequiredService<IOptions<CloudSyncConfig>>().Value.SupabaseConnectionString));
+            services.AddSingleton(sp => new CloudCounterReconciler(
+                sp.GetRequiredService<SqliteConnection>(),
+                sp.GetRequiredService<ICloudCounterSource>(),
+                sp.GetRequiredService<ILogger<CloudCounterReconciler>>()));
             services.AddSingleton<IPosRequestSource>(sp =>
                 new PostgresPosRequestSource(sp.GetRequiredService<IOptions<CloudSyncConfig>>().Value.SupabaseConnectionString));
             services.AddSingleton<IPullService>(sp =>
@@ -168,6 +175,10 @@ namespace Kasir.CloudSync
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = "PRAGMA busy_timeout = 5000;";
+                cmd.ExecuteNonQuery();
+                // Same durability as DbConnection.ConfigurePragmas: this connection writes
+                // the push watermarks, queue flags and pulled stock movements.
+                cmd.CommandText = "PRAGMA synchronous=FULL;";
                 cmd.ExecuteNonQuery();
             }
             return conn;
@@ -295,6 +306,22 @@ namespace Kasir.CloudSync
     // failing step is logged and does not stop the later ones (a Supabase hiccup on
     // sales must not hold back stock_movements). Any failure counts toward the
     // BackoffPolicy so an outage does not hammer the connection budget.
+    //
+    // Step 0 safety: before any cloud step the till's counters are reconciled with what
+    // the cloud already holds (CloudCounterReconciler) at start and after every failed tick
+    // (a possible disconnect). Until one reconcile has succeeded in this process NOTHING
+    // reaches the cloud and no request is pulled: a restored till with stale counters
+    // would otherwise push reissued receipt numbers over real sales. The reconciler
+    // reports why it has not succeeded (SucceededSinceStart / LastError / LastErrorIsPermanent).
+    // The gate is per register id: if register_id changes under the running worker the gate
+    // closes again until a reconcile for the NEW id has succeeded (CoversCurrentRegister).
+    //
+    // After the first success a LATER failed reconcile does not hold the tick
+    // back, it only fails it so the backoff applies. Counters only ever move up and were
+    // already raised to what the cloud held at the last success; anything pushed since is
+    // our own, and the sales upload guard still protects the cloud's sales if a number was
+    // somehow reissued. Holding every push back after a transient outage would only
+    // stall the till.
     internal sealed class CloudSyncWorker : BackgroundService
     {
         private readonly ILogger<CloudSyncWorker> _logger;
@@ -302,20 +329,24 @@ namespace Kasir.CloudSync
         private readonly OutboxRouter _outboxRouter;
         private readonly WatermarkPusher _watermarkPusher;
         private readonly IPullService _pullService;
+        private readonly CloudCounterReconciler _reconciler;
         private int _consecutiveFailures;
+        private bool _reconcileDue = true;
 
         public CloudSyncWorker(
             ILogger<CloudSyncWorker> logger,
             IOptions<CloudSyncConfig> options,
             OutboxRouter outboxRouter,
             WatermarkPusher watermarkPusher,
-            IPullService pullService)
+            IPullService pullService,
+            CloudCounterReconciler reconciler)
         {
             _logger = logger;
             _cfg = options?.Value ?? new CloudSyncConfig();
             _outboxRouter = outboxRouter;
             _watermarkPusher = watermarkPusher;
             _pullService = pullService;
+            _reconciler = reconciler;
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -348,14 +379,53 @@ namespace Kasir.CloudSync
             _logger.LogInformation("CloudSync worker stopped cleanly");
         }
 
-        // One pass: outbox -> stock_movements -> shifts -> pull. True when every step
-        // succeeded.
+        // One pass: reconcile (when due) -> outbox -> stock_movements -> shifts -> pull.
+        // True when every step succeeded.
         internal async Task<bool> TickAsync(CancellationToken ct)
+        {
+            bool ok = true;
+
+            // Also due when register_id changed since the last successful reconcile (re-pair
+            // under a running worker): the new register has not been checked against the cloud.
+            if (!_reconciler.CoversCurrentRegister) _reconcileDue = true;
+
+            if (_reconcileDue)
+            {
+                if (await _reconciler.ReconcileAsync(ct).ConfigureAwait(false))
+                {
+                    _reconcileDue = false;
+                }
+                else
+                {
+                    ok = false;
+                    if (!_reconciler.CoversCurrentRegister)
+                    {
+                        // The reconciler has already logged why (a permanent error, a person
+                        // has to fix register_id, is logged at Error with its own wording).
+                        _logger.LogWarning("Counters not reconciled with the cloud yet ({Error}): no push or pull this tick",
+                            _reconciler.LastError);
+                        return false;
+                    }
+                }
+            }
+
+            ok &= await RunStepsAsync(ct).ConfigureAwait(false);
+
+            // A failed tick may mean the link dropped: reconcile again before the next pushes.
+            if (!ok) _reconcileDue = true;
+            return ok;
+        }
+
+        private async Task<bool> RunStepsAsync(CancellationToken ct)
         {
             bool ok = true;
 
             try
             {
+                // A sale the upload guard refuses is not a failed tick: the router logs it
+                // (count, once per change) and asks it again on its own 10-minute schedule.
+                // Failing the tick would slow every push and trigger a reconcile for a
+                // problem a person has to look at.
                 await _outboxRouter.TickAsync(_cfg.BatchSize, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -366,6 +436,9 @@ namespace Kasir.CloudSync
             }
 
             ok &= await PushAsync(WatermarkPusher.StockMovementsTable, WatermarkPusher.StockMovementsWatermarkKey, ct)
+                .ConfigureAwait(false);
+            // Rows issued while register_id was present but invalid: their own read position.
+            ok &= await PushAsync(WatermarkPusher.StockMovementsTable, WatermarkPusher.StockMovementsUnregisteredWatermarkKey, ct)
                 .ConfigureAwait(false);
             ok &= await PushAsync(WatermarkPusher.ShiftsTable, WatermarkPusher.ShiftsWatermarkKey, ct)
                 .ConfigureAwait(false);

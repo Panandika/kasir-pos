@@ -89,6 +89,11 @@ public partial class PriceChangeView : UserControl
 
     private async void EditSelectedPrice()
     {
+        // Test register 99 (practice till): stored prices are read-only; say so before the
+        // user types anything. The service refuses the save as well.
+        string blocked = _priceService.BlockedReason;
+        if (blocked != null) { await MsgBox.Show(NavigationService.Owner, blocked); return; }
+
         var row = DgvPrices.SelectedItem as PriceRow;
         if (row == null) { await MsgBox.Show(NavigationService.Owner, "Pilih produk dulu."); return; }
 
@@ -130,6 +135,9 @@ public partial class PriceChangeView : UserControl
 
     private async void SaveChanges()
     {
+        string blocked = _priceService.BlockedReason;
+        if (blocked != null) { await MsgBox.Show(NavigationService.Owner, blocked); return; }
+
         var changes = new List<PriceChangeEntry>();
         foreach (var row in _allRows)
         {
