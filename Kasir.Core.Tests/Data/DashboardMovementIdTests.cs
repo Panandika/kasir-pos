@@ -26,6 +26,7 @@ namespace Kasir.Tests.Data
         {
             _db = TestDb.Create();
             _repo = new StockMovementRepository(_db);
+            new ConfigRepository(_db).Set("register_id", "01"); // the embedded schema does not seed it
         }
 
         [TearDown]
@@ -55,9 +56,9 @@ namespace Kasir.Tests.Data
         }
 
         [Test]
-        public void PosInsert_OnAnEmptyLedger_StartsAtOne()
+        public void PosInsert_OnAnEmptyLedger_StartsJustAboveTheLegacy32BitIdRange()
         {
-            _repo.Insert(Sale("KLR-01-2610-0001")).Should().Be(1);
+            _repo.Insert(Sale("KLR-01-2610-0001")).Should().Be(PosIdRange.Base + PosIdRange.PerRegister + 1);
         }
 
         [Test]

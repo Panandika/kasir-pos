@@ -39,6 +39,49 @@ namespace Kasir.Tests.Data
             });
         }
 
+        // Step 0 safety: a restored till has no local shifts (they are not in snapshots) but the
+        // cloud already holds this register's shifts under (register_id, id). The reconciler
+        // stores the highest cloud id in config; new shifts continue above it.
+        [Test]
+        public void OpenShift_WithoutAFloor_StartsAtOne_AsBefore()
+        {
+            OpenAt("2026-05-07 08:00:00").Should().Be(1);
+            OpenAt("2026-05-07 14:00:00", "2").Should().Be(2);
+        }
+
+        [Test]
+        public void OpenShift_ContinuesAboveTheCloudFloor()
+        {
+            new ConfigRepository(_db).Set(ShiftRepository.IdFloorKey, "40");
+
+            OpenAt("2026-05-07 08:00:00").Should().Be(41);
+            OpenAt("2026-05-07 14:00:00", "2").Should().Be(42);
+        }
+
+        [Test]
+        public void OpenShift_IgnoresAFloorBelowTheLocalMax()
+        {
+            OpenAt("2026-05-06 08:00:00");
+            OpenAt("2026-05-06 14:00:00", "2");
+            new ConfigRepository(_db).Set(ShiftRepository.IdFloorKey, "1");
+
+            OpenAt("2026-05-07 08:00:00").Should().Be(3);
+        }
+
+        [Test]
+        public void OpenShiftAtomic_AlsoContinuesAboveTheCloudFloor()
+        {
+            new ConfigRepository(_db).Set(ShiftRepository.IdFloorKey, "7");
+
+            int id = _repo.OpenShiftAtomic(new Shift
+            {
+                RegisterId = "01", CashierId = 1, OpenedAt = "2026-05-07 08:00:00", OpeningCash = 100
+            }, "2026-05-07");
+
+            id.Should().Be(8);
+            _repo.GetById(8).Should().NotBeNull();
+        }
+
         [Test]
         public void NextShiftNumber_NoShifts_ReturnsOne()
         {

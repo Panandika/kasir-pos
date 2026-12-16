@@ -119,6 +119,27 @@ namespace Kasir.Data.Repositories
             }
         }
 
+        /// <summary>
+        /// Raises the (prefix, register) counter to at least <paramref name="value"/> so the
+        /// next number issued is above it. Never lowers it; creates the row when missing.
+        /// Used when the highest number already issued is learnt after the fact (restore
+        /// from a snapshot, cloud reconcile). Returns true when the stored value changed.
+        /// Single statements, so it joins any ambient transaction.
+        /// </summary>
+        public bool RaiseTo(string prefix, string registerId, int value)
+        {
+            SqlHelper.ExecuteNonQuery(_db,
+                "INSERT OR IGNORE INTO counters (prefix, register_id, current_value) VALUES (@prefix, @reg, 0)",
+                SqlHelper.Param("@prefix", prefix),
+                SqlHelper.Param("@reg", registerId));
+            return SqlHelper.ExecuteNonQuery(_db,
+                @"UPDATE counters SET current_value = @val
+                  WHERE prefix = @prefix AND register_id = @reg AND current_value < @val",
+                SqlHelper.Param("@val", value),
+                SqlHelper.Param("@prefix", prefix),
+                SqlHelper.Param("@reg", registerId)) > 0;
+        }
+
         public void Reset(string prefix, string registerId)
         {
             SqlHelper.ExecuteNonQuery(_db,

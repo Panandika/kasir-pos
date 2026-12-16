@@ -82,5 +82,29 @@ namespace Kasir.CloudSync.Tests.TestHelpers
             }
             return Task.FromResult<IReadOnlyCollection<long>>(written);
         }
+
+        // Same semantics as GenericSink.UpsertGuardedAsync: a row whose key is held by a
+        // different record (identity columns differ) is left untouched and reported.
+        public Task<IReadOnlyCollection<string>> UpsertGuardedAsync(TableMapping mapping,
+            IReadOnlyCollection<IDictionary<string, object>> rows, IReadOnlyList<string> identityColumns,
+            CancellationToken ct)
+        {
+            Enter(rows.Count);
+            RejectDuplicateKeys(mapping, rows);
+            var t = Table(mapping.TableName);
+            var refused = new List<string>();
+            foreach (var r in rows)
+            {
+                string k = Key(mapping, r);
+                if (t.TryGetValue(k, out var existing)
+                    && identityColumns.Any(c => !Equals(existing.TryGetValue(c, out var v) ? v : null, r[c])))
+                {
+                    refused.Add(k);
+                    continue;
+                }
+                t[k] = new Dictionary<string, object>(r);
+            }
+            return Task.FromResult<IReadOnlyCollection<string>>(refused);
+        }
     }
 }

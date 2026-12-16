@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
+using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia;
@@ -251,6 +252,8 @@ public partial class ProductView : UserControl
             LoadGrid();
             SetStatus("Produk tersimpan: " + p.ProductCode);
         }
+        // Practice till (register 99): a stored price may not change; say so, save nothing.
+        catch (PriceChangeBlockedException ex) { await MsgBox.Show(NavigationService.Owner, ex.Message); }
         catch (Exception ex) { await MsgBox.Show(NavigationService.Owner, "Gagal: " + ex.Message); }
     }
 
@@ -260,20 +263,30 @@ public partial class ProductView : UserControl
         var owner = NavigationService.Owner;
         if (owner == null) return;
         var result = await WholesaleTierDialog.Show(owner, _currentProduct);
-        if (result)
+        if (result) await SaveWholesaleTiers(owner);
+    }
+
+    // Persist updated tier values
+    private async Task SaveWholesaleTiers(Window owner)
+    {
+        try
         {
-            // Persist updated tier values
-            try
+            if (_currentProduct != null && _currentProduct.Id != 0)
             {
-                if (_currentProduct.Id != 0)
-                {
-                    _productRepo.Update(_currentProduct, writeCostPrice: false);
-                    LoadGrid();
-                }
-                SetStatus("Harga grosir tersimpan");
+                _productRepo.Update(_currentProduct, writeCostPrice: false);
+                LoadGrid();
             }
-            catch (Exception ex) { await MsgBox.Show(owner, "Gagal: " + ex.Message); }
+            SetStatus("Harga grosir tersimpan");
         }
+        catch (PriceChangeBlockedException ex)
+        {
+            // Practice till (register 99): the dialog edited the in-memory product, the
+            // database was not changed. Drop the edit so a later save does not resend it.
+            if (_currentProduct != null)
+                _currentProduct = _productRepo.GetByCode(_currentProduct.ProductCode) ?? _currentProduct;
+            await MsgBox.Show(owner, ex.Message);
+        }
+        catch (Exception ex) { await MsgBox.Show(owner, "Gagal: " + ex.Message); }
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

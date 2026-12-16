@@ -19,14 +19,35 @@ namespace Kasir.Data.Repositories
         // PullService, WP-04). POS-written rows stay below it.
         public const long DashboardIdFloor = 5_000_000_000L;
 
-        // The id is assigned explicitly as (highest id below DashboardIdFloor) + 1.
+        // POS ids start above the legacy 32-bit row-hash ids that the cloud mirror holds
+        // (up to 2^32-1): a POS id at or below that range could collide with a legacy cloud
+        // row, which the cloud push refuses to overwrite. POS ids therefore live in
+        // [PosIdBase + 1, DashboardIdFloor), and inside it every register owns its own
+        // sub-range (PosIdRange), so two registers never issue the same id.
+        public const long PosIdBase = PosIdRange.Base;
+
+        // config key: highest stock_movements id the cloud already holds INSIDE THIS
+        // REGISTER'S SUB-RANGE (CloudCounterReconciler). A till restored from a snapshot,
+        // or re-commissioned, never issues an id at or below it. Only ever raised; a value
+        // outside the current register's sub-range (the till was re-paired) is ignored.
+        public const string PosIdFloorKey = "pos_movement_id_floor";
+
+        // The id is assigned explicitly as max(highest local id inside this register's
+        // sub-range, the sub-range base, cloud floor) + 1, where the sub-range comes from
+        // config register_id (PosIdRange). Ids below the base (legacy hash ids, snapshot
+        // rows) and rows of other registers' sub-ranges never move it.
         // stock_movements.id is a plain INTEGER PRIMARY KEY, so SQLite's own choice
         // would be MAX(rowid) + 1 over the whole table: after the first pulled row
         // (id 5,000,000,000) every POS sale would land in the reserved range, collide
         // with the next pulled id, and be skipped by the cloud push (id < floor).
         // The ORDER BY id DESC LIMIT 1 form is a single rowid b-tree seek.
-        // Returns the new id as long: a register commissioned from a snapshot can hold
-        // legacy hash ids above int.MaxValue (up to ~4.29B), below the floor.
+        // One INSERT ... SELECT, so allocation stays atomic; when the next id would pass the
+        // top of the sub-range nothing is written and InvalidOperationException is thrown
+        // (a register never spills into another register's range). A register id that is
+        // present but not a number 0..99 allocates from PosIdRange's unregistered band instead, so
+        // selling keeps working; the cloud worker reports that state loudly and holds back
+        // every upload until the register id is fixed (CloudCounterReconciler).
+        // Returns the new id as long: legacy hash ids and POS ids exceed int.MaxValue.
         public long Insert(StockMovement m)
         {
             return InsertCore(m, null, null);
@@ -43,18 +64,27 @@ namespace Kasir.Data.Repositories
 
         private long InsertCore(StockMovement m, long? explicitId, string movedAt)
         {
-            SqlHelper.ExecuteNonQuery(_db,
+            PosIdRange.ForRegisterOrUnregistered(new ConfigRepository(_db).Get("register_id") ?? PosIdRange.DefaultRegisterId, out long lo, out long hi);
+            int inserted = SqlHelper.ExecuteNonQuery(_db,
                 @"INSERT INTO stock_movements (id, product_code, vendor_code, dept_code, location_code,
                   account_code, sub_code, journal_no, movement_type, doc_date, period_code,
                   qty_in, qty_out, val_in, val_out, cost_price, is_posted, changed_by, changed_at, created_at)
-                  VALUES (COALESCE(@id,
-                            COALESCE((SELECT id FROM stock_movements WHERE id < @floor ORDER BY id DESC LIMIT 1), 0) + 1),
+                  SELECT n.id,
                   @product, @vendor, @dept, @loc, @acc, @sub, @jnl, @type, @date, @period,
                   @qtyIn, @qtyOut, @valIn, @valOut, @cost, 0, @changedBy,
                   COALESCE(@movedAt, datetime('now','localtime')),
-                  COALESCE(@movedAt, datetime('now','localtime')))",
+                  COALESCE(@movedAt, datetime('now','localtime'))
+                  FROM (SELECT COALESCE(@id,
+                            MAX(COALESCE((SELECT id FROM stock_movements WHERE id > @lo AND id <= @hi ORDER BY id DESC LIMIT 1), 0),
+                                @lo,
+                                COALESCE((SELECT CAST(value AS INTEGER) FROM config
+                                           WHERE key = @floorKey
+                                             AND CAST(value AS INTEGER) > @lo AND CAST(value AS INTEGER) <= @hi), 0)) + 1) AS id) AS n
+                  WHERE @id IS NOT NULL OR n.id <= @hi",
                 SqlHelper.Param("@id", explicitId.HasValue ? (object)explicitId.Value : null),
-                SqlHelper.Param("@floor", DashboardIdFloor),
+                SqlHelper.Param("@lo", lo),
+                SqlHelper.Param("@hi", hi),
+                SqlHelper.Param("@floorKey", PosIdFloorKey),
                 SqlHelper.Param("@movedAt", movedAt),
                 SqlHelper.Param("@product", m.ProductCode),
                 SqlHelper.Param("@vendor", m.VendorCode ?? ""),
@@ -72,6 +102,16 @@ namespace Kasir.Data.Repositories
                 SqlHelper.Param("@valOut", m.ValOut),
                 SqlHelper.Param("@cost", m.CostPrice),
                 SqlHelper.Param("@changedBy", m.ChangedBy));
+
+            if (inserted == 0)
+            {
+                throw new InvalidOperationException(
+                    "POS stock movement id range exhausted: the next id would pass "
+                    + hi.ToString(CultureInfo.InvariantCulture)
+                    + ", the top of this register's range (above it: other registers and, from "
+                    + DashboardIdFloor.ToString(CultureInfo.InvariantCulture)
+                    + ", dashboard-originated movements). Nothing was written.");
+            }
 
             return SqlHelper.LastInsertRowId(_db);
         }
@@ -167,6 +207,57 @@ namespace Kasir.Data.Repositories
                 ChangedBy = SqlHelper.GetInt(reader, "changed_by"),
                 ChangedAt = SqlHelper.GetString(reader, "changed_at")
             };
+        }
+    }
+
+    // Where each register's POS stock_movements ids live (step 0 safety).
+    //   Base = 4,294,967,295 = top of the legacy 32-bit hash-id space held in the cloud.
+    //   Register r (0..99) owns (Base + r*7,000,000, Base + (r+1)*7,000,000]  (7,000,000 ids).
+    //   Register 99 therefore tops out at 4,994,967,295, below DashboardIdFloor (5e9).
+    //   (4,994,967,295, 5e9) = 5,032,704 ids are the "unregistered" band, used only while
+    //   config register_id is present but not a number 0..99, so no valid register's range
+    //   is ever reused. (A missing register_id is register 01, DefaultRegisterId.)
+    // The ranges are disjoint, so register 01 and the test register 99 can sell in the same
+    // period without issuing the same id (cloud PK is the id alone).
+    public static class PosIdRange
+    {
+        public const long Base = 4_294_967_295L;
+        public const long PerRegister = 7_000_000L;
+        public const int MaxRegister = 99;
+
+        // What the rest of the app assumes when config has no register_id
+        // (`Get("register_id") ?? "01"`). A MISSING id is register 01; the unregistered band
+        // is only for a value that is present but not a number 0..99.
+        public const string DefaultRegisterId = "01";
+
+        // Lowest id (exclusive) and highest id (inclusive) of the unregistered band.
+        public const long UnregisteredLo = Base + (MaxRegister + 1) * PerRegister;
+        public const long UnregisteredHi = StockMovementRepository.DashboardIdFloor - 1;
+
+        // lo exclusive, hi inclusive. False when registerId is not digits only or above 99.
+        public static bool TryForRegister(string registerId, out long lo, out long hi)
+        {
+            lo = hi = 0;
+            if (string.IsNullOrEmpty(registerId) || registerId.Length > 3) return false;
+            int n = 0;
+            foreach (char c in registerId)
+            {
+                if (c < '0' || c > '9') return false;
+                n = n * 10 + (c - '0');
+            }
+            if (n > MaxRegister) return false;
+            lo = Base + n * PerRegister;
+            hi = lo + PerRegister;
+            return true;
+        }
+
+        // The register's range, or the unregistered band when the id is not 0..99.
+        public static bool ForRegisterOrUnregistered(string registerId, out long lo, out long hi)
+        {
+            if (TryForRegister(registerId, out lo, out hi)) return true;
+            lo = UnregisteredLo;
+            hi = UnregisteredHi;
+            return false;
         }
     }
 }

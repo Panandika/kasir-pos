@@ -10,6 +10,10 @@ namespace Kasir.Data.Repositories
     {
         private readonly SqliteConnection _db;
 
+        // config key: highest shifts.id the cloud holds for this register
+        // (CloudCounterReconciler). Only ever raised.
+        public const string IdFloorKey = "pos_shift_id_floor";
+
         public ShiftRepository(SqliteConnection db)
         {
             _db = db;
@@ -22,9 +26,17 @@ namespace Kasir.Data.Repositories
         /// </summary>
         public int OpenShift(Shift shift)
         {
+            // The id is explicit: max(highest local id, cloud floor) + 1. shifts.id is the
+            // rowid (no AUTOINCREMENT sequence to bump), and a restored till has no local
+            // shifts while the cloud keys this register's shifts by (register_id, id); the
+            // reconciler stores the highest cloud id under IdFloorKey so ids never restart
+            // at 1 and never reuse a shift the cloud already holds.
             SqlHelper.ExecuteNonQuery(_db,
-                @"INSERT INTO shifts (register_id, shift_number, cashier_id, opened_at, opening_cash, status)
-                  VALUES (@reg, @shift, @cashier, @opened, @cash, 'O')",
+                @"INSERT INTO shifts (id, register_id, shift_number, cashier_id, opened_at, opening_cash, status)
+                  VALUES (MAX(COALESCE((SELECT MAX(id) FROM shifts), 0),
+                              COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = @floorKey), 0)) + 1,
+                          @reg, @shift, @cashier, @opened, @cash, 'O')",
+                SqlHelper.Param("@floorKey", IdFloorKey),
                 SqlHelper.Param("@reg", shift.RegisterId),
                 SqlHelper.Param("@shift", shift.ShiftNumber),
                 SqlHelper.Param("@cashier", shift.CashierId),

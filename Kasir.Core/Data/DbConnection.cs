@@ -271,7 +271,10 @@ namespace Kasir.Data
                 cmd.CommandText = "PRAGMA busy_timeout=5000;";
                 cmd.ExecuteNonQuery();
 
-                cmd.CommandText = "PRAGMA synchronous=NORMAL;";
+                // FULL, not NORMAL: under WAL, NORMAL skips the WAL fsync on commit, so a
+                // sale committed just before a power cut can vanish and the receipt
+                // counter rolls back with it (the next sale reissues the same number).
+                cmd.CommandText = "PRAGMA synchronous=FULL;";
                 cmd.ExecuteNonQuery();
 
                 cmd.CommandText = "PRAGMA foreign_keys=ON;";

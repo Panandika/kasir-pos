@@ -42,3 +42,50 @@ jobs:
         name: kasir-avalonia-win-x64
         path: publish/win-x64/
         retention-days: 14
+
+  # Step 0 safety: the cloud-side SQL (upload guard, counter reads, watermark push) is only
+  # proven against a real Postgres. These fixtures are [Explicit] and skip themselves without
+  # KASIR_CLOUDSYNC_TEST_PG; here the variable points at the service container below. Only the
+  # fixtures that work on a bare Postgres run: CrossRepoPostgresTests and PhaseAEndToEndTests
+  # need the dashboard stack (its migrations) and are not part of this job.
+  cloudsync-postgres-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      KASIR_CLOUDSYNC_TEST_PG: Host=127.0.0.1;Port=5432;Database=postgres;Username=postgres;Password=postgres
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '10.x'
+
+    - name: Run the Postgres-backed CloudSync tests
+      run: dotnet test Kasir.CloudSync.Tests/Kasir.CloudSync.Tests.csproj -c Release --filter "FullyQualifiedName~Step0SafetyPostgresTests|FullyQualifiedName~WatermarkPusherPostgresTests|FullyQualifiedName~PullServicePostgresTests|FullyQualifiedName~SnapshotBuilderPostgresTests" --logger "trx;LogFileName=postgres-tests.trx" --results-directory TestResults
+
+    # A filter that matches nothing (a renamed fixture) or fixtures that skip themselves
+    # still make `dotnet test` exit 0. Require this many tests to have PASSED. Raise the
+    # number when Postgres tests are added; never lower it to hide a skip.
+    - name: Fail if too few Postgres tests passed
+      run: |
+        MIN_PASSED=27
+        passed=$(grep -o 'outcome="Passed"' TestResults/postgres-tests.trx | wc -l)
+        echo "Postgres tests passed: $passed (minimum $MIN_PASSED)"
+        if [ "$passed" -lt "$MIN_PASSED" ]; then
+          echo "::error::Only $passed Postgres tests passed, expected at least $MIN_PASSED. Did the filter match nothing, or did the fixtures skip?"
+          exit 1
+        fi

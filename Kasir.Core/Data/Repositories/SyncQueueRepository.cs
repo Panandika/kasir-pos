@@ -6,6 +6,10 @@ namespace Kasir.Data.Repositories
 {
     public class SyncQueueRepository
     {
+        // last_error prefix of a sales row the cloud upload guard refused: the cloud already
+        // holds a DIFFERENT sale under that journal_no, so nothing was written for the key.
+        public const string JournalConflictMarker = "journal_conflict";
+
         private readonly SqliteConnection _db;
 
         public SyncQueueRepository(SqliteConnection db)
@@ -49,12 +53,7 @@ namespace Kasir.Data.Repositories
         // row before its LAN peers have.
         public List<SyncQueueEntry> GetPendingCloud(int limit)
         {
-            return SqlHelper.Query(_db,
-                @"SELECT * FROM sync_queue
-                  WHERE cloud_synced = 0 AND status = 'synced'
-                  ORDER BY id ASC LIMIT @limit",
-                MapEntry,
-                SqlHelper.Param("@limit", limit));
+            return QueryPendingCloud(limit, null, true);
         }
 
         // Same as GetPendingCloud, limited to the given tables (CloudSync push scope,
@@ -62,10 +61,65 @@ namespace Kasir.Data.Repositories
         // from starving the in-scope rows behind it.
         public List<SyncQueueEntry> GetPendingCloud(int limit, IReadOnlyCollection<string> tables)
         {
-            if (tables == null) return GetPendingCloud(limit);
-            if (tables.Count == 0) return new List<SyncQueueEntry>();
+            return QueryPendingCloud(limit, tables, true);
+        }
 
-            var parameters = new List<SqliteParameter> { SqlHelper.Param("@limit", limit) };
+        // includeConflicts = false leaves out the rows the upload guard refused (last_error
+        // starts with JournalConflictMarker): the worker retries those on their own slow
+        // schedule instead of every tick. Either way refused rows sort after all others, so
+        // a pile of them at the head of the queue cannot starve the sales queued behind.
+        public List<SyncQueueEntry> GetPendingCloud(int limit, IReadOnlyCollection<string> tables, bool includeConflicts)
+        {
+            return QueryPendingCloud(limit, tables, includeConflicts);
+        }
+
+        private List<SyncQueueEntry> QueryPendingCloud(int limit, IReadOnlyCollection<string> tables, bool includeConflicts)
+        {
+            if (tables != null && tables.Count == 0) return new List<SyncQueueEntry>();
+
+            var parameters = new List<SqliteParameter>
+            {
+                SqlHelper.Param("@limit", limit),
+                SqlHelper.Param("@conflict", JournalConflictMarker + "%")
+            };
+            string tableFilter = TableFilter(tables, parameters);
+            string conflictFilter = includeConflicts ? "" : " AND (last_error IS NULL OR last_error NOT LIKE @conflict)";
+            return SqlHelper.Query(_db,
+                @"SELECT * FROM sync_queue
+                  WHERE cloud_synced = 0 AND status = 'synced'" + tableFilter + conflictFilter + @"
+                  ORDER BY CASE WHEN last_error LIKE @conflict THEN 1 ELSE 0 END, id ASC LIMIT @limit",
+                MapEntry,
+                parameters.ToArray());
+        }
+
+        // One page of the rows the upload guard refused (last_error starts with
+        // JournalConflictMarker): queue ids above afterId, oldest first. The worker asks the
+        // cloud about them again on its own slow schedule, one page per retry, moving afterId
+        // to the last id it got and back to 0 after a short page, so with more refused rows
+        // than one batch every one of them is still asked again in turn.
+        public List<SyncQueueEntry> GetRefusedCloud(int limit, IReadOnlyCollection<string> tables, long afterId)
+        {
+            if (tables != null && tables.Count == 0) return new List<SyncQueueEntry>();
+
+            var parameters = new List<SqliteParameter>
+            {
+                SqlHelper.Param("@limit", limit),
+                SqlHelper.Param("@after", afterId),
+                SqlHelper.Param("@conflict", JournalConflictMarker + "%")
+            };
+            string tableFilter = TableFilter(tables, parameters);
+            return SqlHelper.Query(_db,
+                @"SELECT * FROM sync_queue
+                  WHERE cloud_synced = 0 AND status = 'synced' AND last_error LIKE @conflict AND id > @after" + tableFilter + @"
+                  ORDER BY id ASC LIMIT @limit",
+                MapEntry,
+                parameters.ToArray());
+        }
+
+        // " AND table_name IN (@t0, @t1 ...)" (parameters added), or "" for no table filter.
+        private static string TableFilter(IReadOnlyCollection<string> tables, List<SqliteParameter> parameters)
+        {
+            if (tables == null) return "";
             var names = new List<string>();
             int i = 0;
             foreach (var t in tables)
@@ -74,13 +128,7 @@ namespace Kasir.Data.Repositories
                 names.Add(n);
                 parameters.Add(SqlHelper.Param(n, t));
             }
-            return SqlHelper.Query(_db,
-                @"SELECT * FROM sync_queue
-                  WHERE cloud_synced = 0 AND status = 'synced'
-                    AND table_name IN (" + string.Join(", ", names) + @")
-                  ORDER BY id ASC LIMIT @limit",
-                MapEntry,
-                parameters.ToArray());
+            return " AND table_name IN (" + string.Join(", ", names) + ")";
         }
 
         public void MarkSynced(int id)
@@ -122,13 +170,38 @@ namespace Kasir.Data.Repositories
 
         // Phase 6 cloud-sync writer: invoked only after PostgresSink confirms the row
         // landed in Supabase. Independent of MarkSynced; the two flags never conflict.
+        // An upload-guard refusal note (JournalConflictMarker) is cleared: the row did reach the
+        // cloud, so it is no longer a conflict. Any other last_error is left as it was.
         public void MarkCloudSynced(long id)
         {
             SqlHelper.ExecuteNonQuery(_db,
                 @"UPDATE sync_queue SET cloud_synced = 1,
-                  cloud_synced_at = datetime('now','localtime')
+                  cloud_synced_at = datetime('now','localtime'),
+                  last_error = CASE WHEN last_error LIKE @conflict THEN NULL ELSE last_error END
                   WHERE id = @id",
-                SqlHelper.Param("@id", id));
+                SqlHelper.Param("@id", id),
+                SqlHelper.Param("@conflict", JournalConflictMarker + "%"));
+        }
+
+        // Upload guard refusal (cloud holds a different sale under this journal_no): the row
+        // stays cloud_synced = 0 and is retried; only last_error records why. status and
+        // retry_count are LAN-sync state (a 'failed' status would also drop the row out of
+        // the cloud drain), so they are left alone.
+        public void MarkCloudConflict(long id, string reason)
+        {
+            SqlHelper.ExecuteNonQuery(_db,
+                "UPDATE sync_queue SET last_error = @error WHERE id = @id",
+                SqlHelper.Param("@id", id),
+                SqlHelper.Param("@error", JournalConflictMarker + ": " + reason));
+        }
+
+        // Sales currently refused by the upload guard (distinct journal_no still unsent).
+        public int CountCloudJournalConflicts()
+        {
+            return SqlHelper.ExecuteScalar<int>(_db,
+                @"SELECT COUNT(DISTINCT record_key) FROM sync_queue
+                  WHERE table_name = 'sales' AND cloud_synced = 0 AND last_error LIKE @conflict",
+                SqlHelper.Param("@conflict", JournalConflictMarker + "%"));
         }
 
         public long GetMaxId()

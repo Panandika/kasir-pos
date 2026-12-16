@@ -14,6 +14,12 @@ namespace Kasir.Services
         private readonly ProductRepository _productRepo;
         private readonly PriceHistoryRepository _historyRepo;
 
+        // Practice ("shadow day") sales run on a till paired as test register 99, which is
+        // wiped from the cloud afterwards. Its stored prices must not change.
+        // The rule itself lives in ProductRepository.Update (every save path passes it).
+        public const string TestRegisterId = ProductRepository.TestRegisterId;
+        public const string TestRegisterMessage = ProductRepository.TestRegisterMessage;
+
         public PriceChangeService(SqliteConnection db)
         {
             _db = db;
@@ -21,8 +27,18 @@ namespace Kasir.Services
             _historyRepo = new PriceHistoryRepository(db);
         }
 
+        // Why stored prices may not be changed on this till right now, or null when they may.
+        // Read from config every call, so the screen can ask before the user edits anything.
+        public string BlockedReason => _productRepo.PriceChangeBlockedReason;
+
         public int ApplyBatchPriceChange(List<PriceChangeEntry> changes, int userId)
         {
+            string blocked = BlockedReason;
+            if (blocked != null)
+            {
+                throw new PriceChangeBlockedException(blocked);
+            }
+
             int count = 0;
             string today = DateTime.Now.ToString("yyyy-MM-dd");
             string period = DateTime.Now.ToString("yyyyMM");

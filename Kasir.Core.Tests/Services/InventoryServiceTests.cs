@@ -235,7 +235,9 @@ namespace Kasir.Tests.Services
         }
 
         // Legacy hash ids reach ~4.29B (below the dashboard floor): Insert must return the
-        // real id, not an int-truncated negative one.
+        // real id, not an int-truncated negative one. POS ids start above the legacy 32-bit
+        // range, inside the register's own sub-range (PosIdRange; default register 01), so a
+        // legacy id below it does not set the next id.
         [Test]
         public void Insert_AfterALegacyIdAboveIntRange_ReturnsTheRealLongId()
         {
@@ -249,7 +251,8 @@ namespace Kasir.Tests.Services
                 DocDate = "2026-10-01", PeriodCode = "202610", QtyOut = 100
             });
 
-            id.Should().Be(4290000001L);
+            id.Should().Be(Kasir.Data.Repositories.PosIdRange.Base + Kasir.Data.Repositories.PosIdRange.PerRegister + 1);
+            id.Should().BeGreaterThan(int.MaxValue);
             SqlHelper.ExecuteScalar<long>(_db, "SELECT id FROM stock_movements WHERE journal_no = 'KLR-1'")
                 .Should().Be(id);
         }

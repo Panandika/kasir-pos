@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Kasir.CloudSync.Outbox;
+using Kasir.CloudSync.Reconcile;
 using Kasir.CloudSync.Pull;
 using Kasir.CloudSync.Push;
 using Kasir.CloudSync.Tests.TestHelpers;
@@ -984,7 +985,8 @@ namespace Kasir.CloudSync.Tests.Pull
             var worker = new CloudSyncWorker(NullLogger<CloudSyncWorker>.Instance, Options.Create(cfg),
                 new OutboxRouter(_db, new SyncQueueRepository(_db), sink, NullLogger<OutboxRouter>.Instance, cfg.OutboxTableList()),
                 new WatermarkPusher(_db, sink, NullLogger<WatermarkPusher>.Instance),
-                _pull);
+                _pull,
+                new CloudCounterReconciler(_db, new FakeCloudCounterSource(), NullLogger<CloudCounterReconciler>.Instance));
 
             (await worker.TickAsync(CancellationToken.None)).Should().BeTrue();
 

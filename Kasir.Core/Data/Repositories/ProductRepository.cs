@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Microsoft.Data.Sqlite;
 using Kasir.Models;
@@ -217,6 +218,7 @@ namespace Kasir.Data.Repositories
         // moved since the caller loaded the product - e.g. a form held open across a purchase).
         public void Update(Product product, bool writeCostPrice = true)
         {
+            EnsurePriceChangeAllowed(product);
             SqlHelper.ExecuteNonQuery(_db,
                 @"UPDATE products SET name = @name, dept_code = @dept,
                   price = @price, price1 = @price1, price2 = @price2, price3 = @price3, price4 = @price4,
@@ -248,6 +250,42 @@ namespace Kasir.Data.Repositories
                 SqlHelper.Param("@status", product.Status),
                 SqlHelper.Param("@changedBy", product.ChangedBy),
                 SqlHelper.Param("@id", product.Id));
+        }
+
+        // Practice ("shadow day") sales run on a till paired as test register 99, which is
+        // wiped from the cloud afterwards. Its stored prices must not change, whichever
+        // screen asks: every product save passes Update, so the rule lives here. A
+        // creation (Insert), non-price edits, cost_price (the stock-in average) and
+        // changes that arrive from elsewhere (cloud pull, LAN pull, snapshot restore, which
+        // do not go through this class) are not covered, on purpose.
+        public const string TestRegisterId = "99";
+        public const string TestRegisterMessage = "Kasir latihan (KLR-99): ubah harga dimatikan.";
+
+        // Why stored prices may not be changed on this till right now, or null when they may.
+        // Read from config every call.
+        public string PriceChangeBlockedReason =>
+            string.Equals(new ConfigRepository(_db).Get("register_id"), TestRegisterId, StringComparison.Ordinal)
+                ? TestRegisterMessage
+                : null;
+
+        private void EnsurePriceChangeAllowed(Product product)
+        {
+            if (PriceChangeBlockedReason == null) return;
+            var stored = SqlHelper.QuerySingle(_db,
+                "SELECT price, price1, price2, price3, price4, buying_price FROM products WHERE id = @id",
+                r => new long[]
+                {
+                    SqlHelper.GetLong(r, "price"), SqlHelper.GetLong(r, "price1"), SqlHelper.GetLong(r, "price2"),
+                    SqlHelper.GetLong(r, "price3"), SqlHelper.GetLong(r, "price4"), SqlHelper.GetLong(r, "buying_price")
+                },
+                SqlHelper.Param("@id", product.Id));
+            if (stored == null) return; // no such product: the UPDATE writes nothing
+            long[] wanted =
+            {
+                product.Price, product.Price1, product.Price2, product.Price3, product.Price4, product.BuyingPrice
+            };
+            for (int i = 0; i < wanted.Length; i++)
+                if (stored[i] != wanted[i]) throw new PriceChangeBlockedException(TestRegisterMessage);
         }
 
         public void UpdateCostPrice(string productCode, long costPrice)
@@ -305,5 +343,11 @@ namespace Kasir.Data.Repositories
                 ChangedAt = SqlHelper.GetString(reader, "changed_at")
             };
         }
+    }
+
+    // Thrown when a stored-price change is refused on the practice till (register 99).
+    public sealed class PriceChangeBlockedException : InvalidOperationException
+    {
+        public PriceChangeBlockedException(string message) : base(message) { }
     }
 }

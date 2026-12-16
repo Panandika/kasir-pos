@@ -26,6 +26,7 @@ namespace Kasir.CloudSync.Tests.Push
 
         private const string SmKey = WatermarkPusher.StockMovementsWatermarkKey;
         private const string ShKey = WatermarkPusher.ShiftsWatermarkKey;
+        private const string BandKey = WatermarkPusher.StockMovementsUnregisteredWatermarkKey;
 
         private sealed class FixedClock : IClock
         {
@@ -202,10 +203,11 @@ namespace Kasir.CloudSync.Tests.Push
             InsertMovement(floor - 1);
             InsertMovement(floor, type: "OPNAME", journal: "OPNAME:s1:P001");
 
-            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+            // floor - 1 is the top of the unregistered band: the band pass is the one that reads it.
+            await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
 
             Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { (floor - 1).ToString() });
-            Wm(SmKey).Should().Be(floor - 1);
+            Wm(BandKey).Should().Be(floor - 1);
             typeof(WatermarkPusher).GetField("DashboardIdFloor").Should()
                 .BeNull("WatermarkPusher must not define its own copy of the floor");
         }
@@ -275,7 +277,8 @@ namespace Kasir.CloudSync.Tests.Push
             Cloud("stock_movements")["5"] = new System.Collections.Generic.Dictionary<string, object>
             {
                 ["id"] = 5L, ["journal_no"] = "KLR-01-2610-0005", ["product_code"] = "P001",
-                ["movement_type"] = "SALE", ["created_at"] = null
+                ["movement_type"] = "SALE", ["doc_date"] = "2026-10-09", ["qty_in"] = 0L, ["qty_out"] = 100L,
+                ["created_at"] = null
             };
             InsertMovement(5);
 
@@ -283,6 +286,230 @@ namespace Kasir.CloudSync.Tests.Push
 
             r.Conflicts.Should().BeEmpty();
             Cloud("stock_movements")["5"]["created_at"].Should().NotBeNull("the real timestamp replaces the null");
+        }
+
+        // Step 0 safety (H3): a till restored from a stale snapshot can sell before its first
+        // reconcile and reissue a receipt number and a stock id the cloud already holds for a
+        // real sale. Same journal + product + type used to MATCH and overwrite that line.
+        private void CloudHasMovement(long id, string journal = "KLR-01-2610-0100", long qtyOut = 100,
+            string docDate = "2026-10-09", string product = "P001", string type = "SALE")
+        {
+            Cloud("stock_movements")[id.ToString()] = new System.Collections.Generic.Dictionary<string, object>
+            {
+                ["id"] = id, ["journal_no"] = journal, ["product_code"] = product, ["movement_type"] = type,
+                ["doc_date"] = docDate, ["qty_in"] = 0L, ["qty_out"] = qtyOut, ["val_out"] = 777L
+            };
+        }
+
+        [Test]
+        public async Task ReissuedMovement_SameJournalProductAndType_ButOtherQty_IsRefused_AndTheRealLineIsKept()
+        {
+            CloudHasMovement(40, qtyOut: 100);
+            InsertMovement(40, qtyOut: 300, journal: "KLR-01-2610-0100");
+
+            var r = await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(40L);
+            r.Pushed.Should().Be(0);
+            Cloud("stock_movements")["40"]["qty_out"].Should().Be(100L, "the real sale's line is not overwritten");
+            Cloud("stock_movements")["40"]["val_out"].Should().Be(777L);
+            _config.Get(WatermarkPusher.ConflictsKey).Should().Be("40");
+        }
+
+        [Test]
+        public async Task ReissuedMovement_SameJournalProductAndType_ButOtherDocDate_IsRefused()
+        {
+            CloudHasMovement(40, docDate: "2026-09-30");
+            InsertMovement(40, qtyOut: 100, journal: "KLR-01-2610-0100"); // doc_date 2026-10-09
+
+            var r = await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(40L);
+            Cloud("stock_movements")["40"]["doc_date"].Should().Be("2026-09-30");
+        }
+
+        [Test]
+        public async Task ReissuedMovement_IsRefused_NotRetried_AndTheWatermarkMovesPast()
+        {
+            CloudHasMovement(40, qtyOut: 100);
+            InsertMovement(40, qtyOut: 300, journal: "KLR-01-2610-0100");
+            InsertMovement(41, journal: "KLR-01-2610-0101");
+
+            var first = await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+            var again = await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            first.Conflicts.Should().Equal(40L);
+            first.Pushed.Should().Be(1);
+            Wm(SmKey).Should().Be(41);
+            again.Read.Should().Be(0, "a refused line is not retried");
+            Cloud("stock_movements")["41"]["journal_no"].Should().Be("KLR-01-2610-0101");
+        }
+
+        [Test]
+        public async Task ResendingTheSameMovement_StillMatches_EvenWhenFlagsAndTimestampsDiffer()
+        {
+            // The same movement again (watermark reset, retry after a crash): identical values,
+            // only posting state / timestamps differ in the cloud copy.
+            Cloud("stock_movements")["5"] = new System.Collections.Generic.Dictionary<string, object>
+            {
+                ["id"] = 5L, ["journal_no"] = "KLR-01-2610-0005", ["product_code"] = "P001",
+                ["movement_type"] = "SALE", ["doc_date"] = "2026-10-09", ["qty_in"] = 0L, ["qty_out"] = 100L,
+                ["is_posted"] = 0L, ["created_at"] = null
+            };
+            InsertMovement(5);
+            using (var post = _db.CreateCommand())
+            {
+                post.CommandText = "UPDATE stock_movements SET is_posted = 1 WHERE id = 5"; // posting flag only
+                post.ExecuteNonQuery();
+            }
+
+            var r = await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().BeEmpty();
+            Cloud("stock_movements")["5"]["is_posted"].Should().Be(1L);
+        }
+
+        // Step 0 safety (H4, N1): the POS band is split per register. The main pass pushes
+        // legacy ids and the register's own sub-range; the unregistered band has its own pass
+        // and watermark; another register's rows (a snapshot restore carries them, the cloud
+        // already holds them) are never pushed.
+        [Test]
+        public async Task MainPass_ReadsLegacyAndOwnRange_AndTheBandPassOnlyTheUnregisteredBand()
+        {
+            long own = PosIdRange.Base + PosIdRange.PerRegister + 5;          // register 01
+            long other = PosIdRange.Base + 2 * PosIdRange.PerRegister + 5;    // register 02
+            long test99 = PosIdRange.Base + 99 * PosIdRange.PerRegister + 5;  // register 99
+            long unreg = PosIdRange.UnregisteredLo + 5;
+            InsertMovement(40);
+            InsertMovement(own);
+            InsertMovement(other);
+            InsertMovement(test99);
+            InsertMovement(unreg);
+
+            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+            Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { "40", own.ToString() });
+            Wm(SmKey).Should().Be(own);
+
+            await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
+            Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { "40", own.ToString(), unreg.ToString() });
+            Wm(BandKey).Should().Be(unreg);
+            Wm(SmKey).Should().Be(own, "the band pass never moves the main watermark");
+        }
+
+        // N1 scenario A: register_id was invalid for a while, the band rows were pushed, then
+        // the id was fixed. The register's own (lower) ids must still be read afterwards.
+        [Test]
+        public async Task OwnRangeRows_StillPush_AfterBandRowsWerePushed()
+        {
+            _config.Set("register_id", "abc");
+            long unreg1 = PosIdRange.UnregisteredLo + 1;
+            long unreg2 = PosIdRange.UnregisteredLo + 2;
+            InsertMovement(unreg1);
+            InsertMovement(unreg2);
+            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+            await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
+            Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { unreg1.ToString(), unreg2.ToString() });
+            Wm(BandKey).Should().Be(unreg2);
+
+            _config.Set("register_id", "01");
+            long own1 = PosIdRange.Base + PosIdRange.PerRegister + 1;
+            long own2 = PosIdRange.Base + PosIdRange.PerRegister + 2;
+            InsertMovement(own1);
+            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+            InsertMovement(own2);
+            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            Cloud("stock_movements").Keys.Should().Contain(new[] { own1.ToString(), own2.ToString() },
+                "ids below the band are still read after band rows went out");
+            Wm(SmKey).Should().Be(own2);
+        }
+
+        [Test]
+        public async Task BandRows_PushExactlyOnce_OnTheirOwnWatermark()
+        {
+            long unreg1 = PosIdRange.UnregisteredLo + 1;
+            long unreg2 = PosIdRange.UnregisteredLo + 2;
+            InsertMovement(unreg1);
+            InsertMovement(unreg2);
+
+            var first = await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
+            int callsAfterFirst = _sink.Calls;
+            var second = await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
+
+            first.Pushed.Should().Be(2);
+            second.Read.Should().Be(0, "nothing above the band watermark");
+            _sink.Calls.Should().Be(callsAfterFirst, "the band rows are not sent again");
+            Wm(BandKey).Should().Be(unreg2);
+            _config.Get(SmKey).Should().Be("0");
+        }
+
+        [Test]
+        public async Task TheBandPass_UsesTheSameGuardedIdentityUpsert()
+        {
+            long unreg = PosIdRange.UnregisteredLo + 1;
+            InsertMovement(unreg, qtyOut: 100, journal: "KLR-01-2610-0001");
+            Cloud("stock_movements")[unreg.ToString()] = new System.Collections.Generic.Dictionary<string, object>
+            {
+                ["id"] = unreg, ["journal_no"] = "KLR-02-2610-0777", ["product_code"] = "P001", ["movement_type"] = "SALE",
+                ["doc_date"] = "2026-10-09", ["qty_in"] = 0L, ["qty_out"] = 100L
+            };
+
+            var r = await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(unreg);
+            Cloud("stock_movements")[unreg.ToString()]["journal_no"].Should().Be("KLR-02-2610-0777");
+            _config.Get(WatermarkPusher.ConflictsKey).Should().Be(unreg.ToString());
+        }
+
+        [Test]
+        public async Task AMissingRegisterId_IsRegister01_SoItsOwnRangeIsPushed()
+        {
+            using var bare = TestDb.Create(); // no config register_id row
+            long own = PosIdRange.Base + PosIdRange.PerRegister + 5;
+            using (var cmd = bare.CreateCommand())
+            {
+                cmd.CommandText =
+                    @"INSERT INTO stock_movements (id, product_code, journal_no, movement_type, doc_date, period_code, location_code, qty_out)
+                      VALUES (@id, 'P001', 'KLR-01-2610-0001', 'SALE', '2026-10-09', '202610', 'T', 100)";
+                cmd.Parameters.AddWithValue("@id", own);
+                cmd.ExecuteNonQuery();
+            }
+            var sink = new InMemoryMirrorSink();
+
+            await new WatermarkPusher(bare, sink, null).PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            sink.Table("stock_movements").Keys.Should().Equal(own.ToString());
+        }
+
+        [Test]
+        public async Task AnotherRegistersHigherRows_DoNotHideThisRegistersNewerRows_BelowThem()
+        {
+            // Register 01 restored from a snapshot that also holds register 99's higher ids.
+            long test99 = PosIdRange.Base + 99 * PosIdRange.PerRegister + 5;
+            InsertMovement(test99);
+            _config.Set(SmKey, "0");
+            long own = PosIdRange.Base + PosIdRange.PerRegister + 5;
+            InsertMovement(own);
+
+            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+
+            Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { own.ToString() });
+            Wm(SmKey).Should().Be(own);
+        }
+
+        [Test]
+        public async Task WithAnInvalidRegisterId_TheMainPassReadsOnlyLegacy_AndTheBandPassTheBand()
+        {
+            _config.Set("register_id", "abc");
+            InsertMovement(40);
+            InsertMovement(PosIdRange.Base + PosIdRange.PerRegister + 5);
+            InsertMovement(PosIdRange.UnregisteredLo + 5);
+
+            await _pusher.PushTableAsync("stock_movements", SmKey, 100, CancellationToken.None);
+            Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { "40" });
+
+            await _pusher.PushTableAsync("stock_movements", BandKey, 100, CancellationToken.None);
+            Cloud("stock_movements").Keys.Should().BeEquivalentTo(new[] { "40", (PosIdRange.UnregisteredLo + 5).ToString() });
         }
 
         [Test]
@@ -412,6 +639,76 @@ namespace Kasir.CloudSync.Tests.Push
             r.Failed.Should().BeTrue();
             Wm(ShKey).Should().Be(1);
             _config.Get(WatermarkPusher.OpenShiftsKey).Should().Be("1");
+        }
+
+        // Step 0 safety (H1): a restored till restarts its shift ids; the cloud key is
+        // (register_id, id), so a plain upsert would overwrite that register's real history.
+        [Test]
+        public async Task Shifts_ADifferentShiftUnderTheSameKey_IsRefused_AndTheCloudRowIsKept()
+        {
+            Cloud("shifts")["1|01"] = new System.Collections.Generic.Dictionary<string, object>
+            {
+                ["id"] = 1L, ["register_id"] = "01", ["shift_number"] = "1", ["cashier_id"] = 1L,
+                ["opened_at"] = "2026-09-01 07:00:00", ["closing_cash"] = 111L, ["status"] = "C"
+            };
+            InsertShift(1, "O"); // opened_at 2026-10-09 07:01:00
+
+            var r = await _pusher.PushTableAsync("shifts", ShKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(1L);
+            r.Pushed.Should().Be(0);
+            Cloud("shifts")["1|01"]["opened_at"].Should().Be("2026-09-01 07:00:00");
+            Cloud("shifts")["1|01"]["closing_cash"].Should().Be(111L);
+            _config.Get(WatermarkPusher.ShiftConflictsKey).Should().Be("1");
+            _config.Get(WatermarkPusher.OpenShiftsKey).Should().BeEmpty("a refused shift is not re-sent every tick");
+            Wm(ShKey).Should().Be(1, "a collision must not stall the push");
+        }
+
+        [Test]
+        public async Task Shifts_ADifferentCashierUnderTheSameKey_IsRefused()
+        {
+            InsertShift(1, "O");
+            await _pusher.PushTableAsync("shifts", ShKey, 100, CancellationToken.None);
+            Cloud("shifts")["1|01"]["cashier_id"] = 9L; // the cloud's shift 1 belongs to someone else
+            CloseShift(1);
+
+            var r = await _pusher.PushTableAsync("shifts", ShKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(1L);
+            Cloud("shifts")["1|01"]["status"].Should().Be("O");
+        }
+
+        [Test]
+        public async Task Shifts_TheSameShiftAfterClose_PassesTheGuard()
+        {
+            InsertShift(1, "O");
+            await _pusher.PushTableAsync("shifts", ShKey, 100, CancellationToken.None);
+            CloseShift(1);
+
+            var r = await _pusher.PushTableAsync("shifts", ShKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().BeEmpty();
+            r.Pushed.Should().Be(1);
+            Cloud("shifts")["1|01"]["status"].Should().Be("C");
+            Cloud("shifts")["1|01"]["closing_cash"].Should().Be(90000000L);
+        }
+
+        [Test]
+        public async Task Shifts_OneRefusedShift_DoesNotHoldBackTheNextOne()
+        {
+            Cloud("shifts")["1|01"] = new System.Collections.Generic.Dictionary<string, object>
+            {
+                ["id"] = 1L, ["register_id"] = "01", ["opened_at"] = "2026-09-01 07:00:00", ["cashier_id"] = 1L
+            };
+            InsertShift(1, "C", "2026-10-09 13:00:00");
+            InsertShift(2, "C", "2026-10-09 14:00:00");
+
+            var r = await _pusher.PushTableAsync("shifts", ShKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(1L);
+            r.Pushed.Should().Be(1);
+            Cloud("shifts").Should().ContainKey("2|01");
+            Wm(ShKey).Should().Be(2);
         }
     }
 }

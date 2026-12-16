@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Kasir.CloudSync.Outbox;
+using Kasir.CloudSync.Reconcile;
 using Kasir.CloudSync.Pull;
 using Kasir.CloudSync.Push;
 using Kasir.CloudSync.Sinks;
@@ -156,7 +157,8 @@ namespace Kasir.CloudSync.Tests.E2E
             _worker = new CloudSyncWorker(NullLogger<CloudSyncWorker>.Instance, Options.Create(workerCfg),
                 new OutboxRouter(_db, new SyncQueueRepository(_db), sink, NullLogger<OutboxRouter>.Instance, workerCfg.OutboxTableList()),
                 new WatermarkPusher(_db, sink, NullLogger<WatermarkPusher>.Instance),
-                _pull);
+                _pull,
+                new CloudCounterReconciler(_db, new FakeCloudCounterSource(), NullLogger<CloudCounterReconciler>.Instance));
         }
 
         [TearDown]
@@ -555,7 +557,8 @@ namespace Kasir.CloudSync.Tests.E2E
             var worker = new CloudSyncWorker(NullLogger<CloudSyncWorker>.Instance, Options.Create(pushCfg),
                 new OutboxRouter(_db, new SyncQueueRepository(_db), sink, NullLogger<OutboxRouter>.Instance, pushCfg.OutboxTableList()),
                 new WatermarkPusher(_db, sink, NullLogger<WatermarkPusher>.Instance),
-                _pull);
+                _pull,
+                new CloudCounterReconciler(_db, new FakeCloudCounterSource(), NullLogger<CloudCounterReconciler>.Instance));
             // The hub row's insert queue entry stands for history the cloud already has
             // (Product() wrote both rows); start from an empty queue.
             Exec("DELETE FROM sync_queue");

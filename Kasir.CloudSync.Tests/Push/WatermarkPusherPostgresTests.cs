@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Kasir.CloudSync.Outbox;
+using Kasir.CloudSync.Reconcile;
 using Kasir.CloudSync.Push;
 using Kasir.CloudSync.Sinks;
 using Kasir.CloudSync.Tests.TestHelpers;
@@ -190,6 +191,51 @@ namespace Kasir.CloudSync.Tests.Push
         }
 
         [Test]
+        public async Task ReissuedMovementId_WithOtherQuantity_IsRefused_AndTheRealLineKept()
+        {
+            // A restored till reissued an id the cloud already holds for the SAME journal_no
+            // and product but another quantity: the stock line is a different one.
+            var sale = Sell(2);
+            long posId = Convert.ToInt64(new SqliteCommand("SELECT max(id) FROM stock_movements", _db).ExecuteScalar());
+            await using (var pg = new NpgsqlConnection(_sinkConn))
+            {
+                await pg.OpenAsync();
+                await ExecAsync(pg,
+                    $@"INSERT INTO stock_movements (id, product_code, journal_no, movement_type, doc_date, period_code, qty_out)
+                       VALUES ({posId}, 'P001', '{sale.JournalNo}', 'SALE', '2026-10-09', '202610', 700);");
+            }
+
+            var r = await Pusher().PushTableAsync("stock_movements", WatermarkPusher.StockMovementsWatermarkKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(posId);
+            (await CloudScalar($"SELECT qty_out FROM stock_movements WHERE id = {posId}")).Should().Be(700L);
+        }
+
+        [Test]
+        public async Task Shift_DifferentShiftUnderTheSameRegisterAndId_IsRefused_ButTheSameShiftAfterCloseIsNot()
+        {
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "INSERT INTO shifts (id, register_id, shift_number, cashier_id, opened_at, status) VALUES (1,'01','1',1,'2026-10-09 07:00:00','O')";
+                cmd.ExecuteNonQuery();
+            }
+            await using (var pg = new NpgsqlConnection(_sinkConn))
+            {
+                await pg.OpenAsync();
+                // The cloud holds ANOTHER shift (other opening time) under (01, 1).
+                await ExecAsync(pg,
+                    @"INSERT INTO shifts (id, register_id, shift_number, cashier_id, opened_at, status, opening_cash)
+                      VALUES (1, '01', '1', 1, '2026-09-01 07:00:00', 'C', 555);");
+            }
+
+            var r = await Pusher().PushTableAsync("shifts", WatermarkPusher.ShiftsWatermarkKey, 100, CancellationToken.None);
+
+            r.Conflicts.Should().Equal(1L);
+            (await CloudScalar("SELECT opening_cash FROM shifts WHERE id = 1 AND register_id = '01'")).Should().Be(555L, "the real cloud shift is untouched");
+            (await CloudScalar("SELECT opened_at FROM shifts WHERE id = 1 AND register_id = '01'")).Should().Be("2026-09-01 07:00:00");
+        }
+
+        [Test]
         public async Task Shift_OpenThenClosed_EndsClosedInSupabase()
         {
             using (var cmd = _db.CreateCommand())
@@ -227,7 +273,8 @@ namespace Kasir.CloudSync.Tests.Push
             var worker = new CloudSyncWorker(NullLogger<CloudSyncWorker>.Instance, Options.Create(cfg),
                 new OutboxRouter(_db, new SyncQueueRepository(_db), sink, NullLogger<OutboxRouter>.Instance, cfg.OutboxTableList()),
                 new WatermarkPusher(_db, sink, NullLogger<WatermarkPusher>.Instance),
-                new Kasir.CloudSync.Pull.NoOpPullService());
+                new Kasir.CloudSync.Pull.NoOpPullService(),
+                new CloudCounterReconciler(_db, new FakeCloudCounterSource(), NullLogger<CloudCounterReconciler>.Instance));
 
             (await worker.TickAsync(CancellationToken.None)).Should().BeTrue();
 

@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using Microsoft.Data.Sqlite;
 using NUnit.Framework;
 using FluentAssertions;
@@ -131,6 +132,158 @@ namespace Kasir.Tests.Data.Repositories
             reader.Read().Should().BeTrue();
             reader.GetInt32(0).Should().Be(1);
             reader.IsDBNull(1).Should().BeFalse("MarkCloudSynced sets the timestamp");
+        }
+
+        // Step 0 upload guard: a sale refused because the cloud holds a DIFFERENT sale under
+        // its journal_no stays cloud_synced=0 (so it is retried and never lost) and carries
+        // the reason in last_error. status/retry_count are untouched: they belong to LAN sync.
+        [Test]
+        public void MarkCloudConflict_Keeps_Row_Unsent_Records_Reason_And_Leaves_Lan_State_Alone()
+        {
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            var row = _repo.GetPendingCloud(10)[0];
+
+            _repo.MarkCloudConflict(row.Id, "different sale under this journal_no");
+
+            var again = _repo.GetPendingCloud(10);
+            again.Should().ContainSingle("a refused row is retried, never dropped");
+            again[0].CloudSynced.Should().Be(0);
+            again[0].Status.Should().Be("synced");
+            again[0].RetryCount.Should().Be(0);
+            again[0].LastError.Should().StartWith(SyncQueueRepository.JournalConflictMarker)
+                .And.Contain("different sale under this journal_no");
+        }
+
+        [Test]
+        public void CountCloudJournalConflicts_Counts_Distinct_Unsent_Sales_Only()
+        {
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced"); // conflicted, queued twice
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0002", "synced"); // conflicted
+            InsertRow("01", "sales", "KLR-01-2610-0003", "synced"); // clean
+            InsertRow("01", "products", "P1", "synced");            // other table, never counted
+            var rows = _repo.GetPendingCloud(10);
+            _repo.CountCloudJournalConflicts().Should().Be(0);
+
+            foreach (var r in rows)
+                if (r.TableName == "sales" && r.RecordKey != "KLR-01-2610-0003")
+                    _repo.MarkCloudConflict(r.Id, "x");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE sync_queue SET last_error = 'SMB share unreachable' WHERE record_key = 'P1'";
+                cmd.ExecuteNonQuery();
+            }
+
+            _repo.CountCloudJournalConflicts().Should().Be(2, "two distinct sales are refused; other errors and tables do not count");
+        }
+
+        [Test]
+        public void CountCloudJournalConflicts_Drops_A_Sale_Once_It_Reaches_The_Cloud()
+        {
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            var row = _repo.GetPendingCloud(10)[0];
+            _repo.MarkCloudConflict(row.Id, "x");
+            _repo.CountCloudJournalConflicts().Should().Be(1);
+
+            _repo.MarkCloudSynced(row.Id);
+
+            _repo.CountCloudJournalConflicts().Should().Be(0);
+        }
+
+        [Test]
+        public void GetPendingCloud_Puts_Refused_Rows_Last_So_They_Cannot_Starve_Later_Sales()
+        {
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0002", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0003", "synced");
+            foreach (var r in _repo.GetPendingCloud(10).GetRange(0, 2))
+                _repo.MarkCloudConflict(r.Id, "x");
+
+            var batch = _repo.GetPendingCloud(2, new[] { "sales" });
+
+            batch.Select(e => e.RecordKey).Should().Equal("KLR-01-2610-0003", "KLR-01-2610-0001");
+        }
+
+        [Test]
+        public void GetPendingCloud_WithoutATableFilter_AlsoPutsRefusedRowsLast()
+        {
+            // L1: the OutboxTables="*" path (no table list) used the plain id order.
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0002", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0003", "synced");
+            foreach (var r in _repo.GetPendingCloud(10).GetRange(0, 2))
+                _repo.MarkCloudConflict(r.Id, "x");
+
+            var batch = _repo.GetPendingCloud(2);
+
+            batch.Select(e => e.RecordKey).Should().Equal("KLR-01-2610-0003", "KLR-01-2610-0001");
+            _repo.GetPendingCloud(2, null).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2610-0003", "KLR-01-2610-0001");
+        }
+
+        [Test]
+        public void GetPendingCloud_CanLeaveRefusedRowsOut()
+        {
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0002", "synced");
+            InsertRow("01", "products", "P1", "synced");
+            _repo.MarkCloudConflict(_repo.GetPendingCloud(10)[0].Id, "x");
+
+            _repo.GetPendingCloud(10, new[] { "sales" }, false).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2610-0002");
+            _repo.GetPendingCloud(10, null, false).Select(e => e.RecordKey)
+                .Should().BeEquivalentTo("KLR-01-2610-0002", "P1");
+            _repo.GetPendingCloud(10, new[] { "sales" }, true).Select(e => e.RecordKey)
+                .Should().Equal("KLR-01-2610-0002", "KLR-01-2610-0001"); // included, but last
+            _repo.GetPendingCloud(10, new string[0], false).Should().BeEmpty();
+        }
+
+        [Test]
+        public void GetRefusedCloud_PagesThroughRefusedRowsOnly_OldestFirst()
+        {
+            for (int i = 1; i <= 5; i++) InsertRow("01", "sales", "KLR-01-2610-000" + i, "synced");
+            InsertRow("01", "products", "P1", "synced");
+            var rows = _repo.GetPendingCloud(10, new[] { "sales" });
+            foreach (var r in rows.Where(r => r.RecordKey != "KLR-01-2610-0003"))
+                _repo.MarkCloudConflict(r.Id, "x"); // 1, 2, 4, 5 refused; 3 is a fresh row
+
+            var page1 = _repo.GetRefusedCloud(2, new[] { "sales" }, 0);
+            var page2 = _repo.GetRefusedCloud(2, new[] { "sales" }, page1[page1.Count - 1].Id);
+            var page3 = _repo.GetRefusedCloud(2, new[] { "sales" }, page2[page2.Count - 1].Id);
+
+            page1.Select(e => e.RecordKey).Should().Equal("KLR-01-2610-0001", "KLR-01-2610-0002");
+            page2.Select(e => e.RecordKey).Should().Equal("KLR-01-2610-0004", "KLR-01-2610-0005");
+            page3.Should().BeEmpty("past the last refused row; the caller starts over from 0");
+            _repo.GetRefusedCloud(10, null, 0).Should().HaveCount(4);
+            _repo.GetRefusedCloud(10, new string[0], 0).Should().BeEmpty();
+        }
+
+        [Test]
+        public void MarkCloudSynced_ClearsARefusalNote_ButKeepsAnyOtherError()
+        {
+            InsertRow("01", "sales", "KLR-01-2610-0001", "synced");
+            InsertRow("01", "sales", "KLR-01-2610-0002", "synced");
+            var rows = _repo.GetPendingCloud(10);
+            _repo.MarkCloudConflict(rows[0].Id, "x");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE sync_queue SET last_error = 'SMB share unreachable' WHERE id = @id";
+                cmd.Parameters.AddWithValue("@id", rows[1].Id);
+                cmd.ExecuteNonQuery();
+            }
+
+            _repo.MarkCloudSynced(rows[0].Id);
+            _repo.MarkCloudSynced(rows[1].Id);
+
+            using var read = _db.CreateCommand();
+            read.CommandText = "SELECT id, last_error, cloud_synced FROM sync_queue ORDER BY id";
+            using var r = read.ExecuteReader();
+            r.Read().Should().BeTrue();
+            r.IsDBNull(1).Should().BeTrue("the refusal note is gone: the sale reached the cloud");
+            r.GetInt32(2).Should().Be(1);
+            r.Read().Should().BeTrue();
+            r.GetString(1).Should().Be("SMB share unreachable");
+            r.GetInt32(2).Should().Be(1);
         }
 
         [Test]
