@@ -35,6 +35,23 @@ namespace Kasir.Tests.Utils
             seq.Should().Be(expectedSeq);
         }
 
+        [TestCase("KLR-01-2610-0042", true)]
+        [TestCase("KLR-02-2610-0042", true)]
+        [TestCase("KLR-99-2610-12345", true)]
+        [TestCase("GHIST-SALE-0001", false)]
+        [TestCase("GHIST-20260101", false)]
+        [TestCase("GSMRY-0001", false)]
+        [TestCase("BPB-01-2610-0042", false)]
+        [TestCase("klr-01-2610-0042", false)]
+        [TestCase("KLR-01-2610-0042x", false)]
+        [TestCase("KLR-1234-2610-0042", false)]
+        [TestCase("", false)]
+        [TestCase(null, false)]
+        public void IsReceiptNumber_IsTrueForATillSaleOfAnyRegisterOnly(string journalNo, bool expected)
+        {
+            Numbering.IsReceiptNumber(journalNo).Should().Be(expected);
+        }
+
         [TestCase("01", true)]
         [TestCase("99", true)]
         [TestCase("7", true)]

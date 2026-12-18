@@ -126,6 +126,45 @@ namespace Kasir.CloudSync.Tests.Pull
             Exec($"UPDATE stock_movements SET created_at = '{ts}', changed_at = '{ts}' WHERE journal_no = '{sale.JournalNo}'");
         }
 
+        // ---------- the test register never pulls ----------
+
+        // The same register under another spelling is still register 99 (KLR-099-... receipts,
+        // PosIdRange reads "099" as 99; the pairing code writes KLR-99 as "99").
+        [TestCase("99")]
+        [TestCase("099")]
+        [TestCase("99 ")]
+        [TestCase(" 99")]
+        [TestCase("KLR-99")]
+        public async Task RegisterNinetyNine_NeverAsksForOrAppliesWebsiteRequests(string registerId)
+        {
+            // Register 99 is the practice till: a pull there would consume real goods receipts
+            // and counts and mark them applied, and the real till would never get them.
+            new ConfigRepository(_db).Set("register_id", registerId);
+            SeedStock("P001", 5000);
+            var req = Opname("P001", 4800, At(9));
+
+            (await _pull.TickAsync(CancellationToken.None)).Should().Be(0);
+
+            _source.FetchCalls.Should().Be(0, "the request table is not even read");
+            _source.RowOf(req.Id).AppliedAt.Should().BeNull("the request stays pending for the real till");
+            OnHand("P001").Should().Be(5000);
+            Scalar("SELECT COUNT(*) FROM stock_movements WHERE id >= 5000000000").Should().Be(0);
+        }
+
+        [TestCase("02")]
+        [TestCase("09")]
+        [TestCase("19")]
+        [TestCase("199")]
+        [TestCase("990")]
+        public async Task OtherRegisters_StillPull(string registerId)
+        {
+            new ConfigRepository(_db).Set("register_id", registerId);
+            SeedStock("P001", 5000);
+            Opname("P001", 4800, At(9));
+
+            (await _pull.TickAsync(CancellationToken.None)).Should().Be(1);
+        }
+
         // ---------- OPNAME ----------
 
         [Test]

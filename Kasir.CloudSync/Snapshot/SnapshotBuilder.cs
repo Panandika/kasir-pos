@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data.Common;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -44,6 +45,9 @@ namespace Kasir.CloudSync.Snapshot
             // Mapped columns/tables the cloud mirror doesn't have (schema drift); the
             // snapshot keeps the local defaults for them.
             public List<string> MissingInCloud = new List<string>();
+            // Legacy sale_items lines whose quantity was not a whole number of units and was
+            // rounded (see SaleLineQuantity). One warning line reports the count.
+            public int LegacyQuantitiesRounded;
         }
 
         // FK-safe order of the tables a snapshot restores: LoadOrder first, then
@@ -87,6 +91,7 @@ namespace Kasir.CloudSync.Snapshot
                 var maxIds = new Dictionary<string, long>();
                 var missing = new List<string>();
                 var cloudColumns = await LoadCloudColumnsAsync(pgConn, ct).ConfigureAwait(false);
+                var rounding = new LegacyRoundingTally();
 
                 // Disable FK while bulk-loading; matches InitialLoader's
                 // replication_role=replica trick on the forward direction. Must run
@@ -122,7 +127,7 @@ namespace Kasir.CloudSync.Snapshot
                                 mapping.Columns.Where(c => present.Contains(c.Name)).ToList());
                         }
 
-                        var loaded = await CopyTableAsync(pgConn, sqlite, tx, mapping, ct).ConfigureAwait(false);
+                        var loaded = await CopyTableAsync(pgConn, sqlite, tx, mapping, rounding, ct).ConfigureAwait(false);
                         totalRows += loaded.RowsCopied;
                         if (loaded.MaxId.HasValue) maxIds[table] = loaded.MaxId.Value;
                     }
@@ -139,6 +144,11 @@ namespace Kasir.CloudSync.Snapshot
 
                     tx.Commit();
                 }
+
+                if (rounding.Rows > 0)
+                    warn?.Invoke(string.Format(CultureInfo.InvariantCulture,
+                        "sale_items: {0} legacy line(s) had a quantity that is not a whole number of units; each was rounded to the nearest unit (at least 1). First: journal {1} line {2}: {3}/100 -> {4}",
+                        rounding.Rows, rounding.FirstJournal, rounding.FirstLineId, rounding.FirstCloudQuantity, rounding.FirstUnits));
 
                 using (var cmd = sqlite.CreateCommand())
                 {
@@ -162,6 +172,7 @@ namespace Kasir.CloudSync.Snapshot
                     MaxIds = maxIds,
                     RowCount = checked((int)totalRows),
                     MissingInCloud = missing,
+                    LegacyQuantitiesRounded = rounding.Rows,
                 };
             }
         }
@@ -209,6 +220,7 @@ namespace Kasir.CloudSync.Snapshot
             SqliteConnection sqlite,
             SqliteTransaction tx,
             TableMapping mapping,
+            LegacyRoundingTally rounding,
             CancellationToken ct)
         {
             var cols = mapping.Columns.Select(c => c.Name).ToList();
@@ -224,7 +236,7 @@ namespace Kasir.CloudSync.Snapshot
             using var reader = await pgCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
-                var row = ReverseRowMapper.FromReaderCore(mapping, reader);
+                var row = ReverseRowMapper.FromReaderCore(mapping, reader, rounding);
                 using var ins = sqlite.CreateCommand();
                 ins.Transaction = tx;
                 ins.CommandText = insert;

@@ -62,6 +62,13 @@ namespace Kasir.CloudSync.Pull
             var result = new PullTickResult();
             LastResult = result;
 
+            // Register 99 is the practice till. The website's requests are addressed to the hub
+            // or to every register; applying them here would consume real goods receipts and
+            // counts and mark them applied, so the real till would never get them. Never pull
+            // there, whatever else is switched on.
+            if (ProductRepository.IsTestRegister(new ConfigRepository(_db).Get("register_id")))
+                return 0;
+
             var pending = (await _source.FetchPendingAsync(_batchSize, ct).ConfigureAwait(false))
                 .OrderBy(r => r, PosRequestKinds.ApplyOrder)
                 .ToList();

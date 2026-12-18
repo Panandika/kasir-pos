@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -37,6 +38,28 @@ namespace Kasir.CloudSync.Sinks
             TableMapping mapping,
             IReadOnlyCollection<IDictionary<string, object>> rows,
             IReadOnlyList<string> identityColumns,
+            CancellationToken ct);
+
+        // Uploads whole sales, ONE transaction per sale (all on one connection):
+        //   1. the guarded header upsert (as UpsertGuardedAsync); if the cloud refuses it
+        //      (a different sale holds that journal_no) nothing else happens for the sale;
+        //   2. the sale's lines are insert-once: the cloud lines for the journal_no are read in id
+        //      order. None = insert sale.Lines in order (the cloud assigns the ids). The same lines
+        //      (SaleUploadShape.LineCompareColumns, in order) = no write at all. Different lines =
+        //      the whole sale, header included, is rolled back and reported Refused (SaleRefusal.Lines);
+        //      cloud lines are never deleted, replaced or updated.
+        //      A sale with no lines leaves the cloud lines alone.
+        // onResult is called right AFTER each sale's transaction ended (committed, refused
+        // or rolled back), so the caller can record the outcome before the next sale starts;
+        // that is the only moment a local "sent" mark is safe. A constraint or data error on
+        // one sale rolls that sale back and is reported as Rejected; any other failure
+        // (a lost connection) throws, and the sales that already have a result stay done.
+        Task UploadSalesAsync(
+            TableMapping headerMapping,
+            TableMapping lineMapping,
+            IReadOnlyList<SaleUpload> sales,
+            IReadOnlyList<string> identityColumns,
+            Action<SaleUploadResult> onResult,
             CancellationToken ct);
     }
 }

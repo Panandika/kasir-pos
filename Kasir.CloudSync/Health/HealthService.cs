@@ -23,6 +23,7 @@ namespace Kasir.CloudSync.Health
         private readonly SqliteConnection _db;
         private readonly DateTime _startedAtUtc;
         private readonly Func<DateTime> _utcNow;
+        private readonly IReadOnlyCollection<string> _outboxTables;
 
         public const long LagWarningSeconds = 5 * 60;
         public const long LagCriticalSeconds = 15 * 60;
@@ -32,9 +33,12 @@ namespace Kasir.CloudSync.Health
         public const long SupabaseDbCriticalMb = 475;
         public const int ErrorRateWarningPer5m = 10;
 
-        public HealthService(SqliteConnection db, Func<DateTime> utcNow = null)
+        // outboxTables: the sync_queue tables the uploader ships (CloudSyncConfig.OutboxTableList());
+        // only their unsent rows count as outbox depth. null = every table.
+        public HealthService(SqliteConnection db, Func<DateTime> utcNow = null, IReadOnlyCollection<string> outboxTables = null)
         {
             _db = db;
+            _outboxTables = outboxTables;
             _utcNow = utcNow ?? (() => DateTime.UtcNow);
             _startedAtUtc = _utcNow();
         }
@@ -51,12 +55,9 @@ namespace Kasir.CloudSync.Health
                 SupabaseDbSizeMb = supabaseDbSizeMb
             };
 
-            // outbox_depth across all tables
-            using (var cmd = _db.CreateCommand())
-            {
-                cmd.CommandText = "SELECT COUNT(*) FROM sync_queue WHERE cloud_synced = 0;";
-                snap.OutboxDepth = Convert.ToInt64(cmd.ExecuteScalar());
-            }
+            // outbox_depth: unsent rows of the tables the uploader ships (rows that are not for
+            // upload, or of tables it never ships, are not waiting for anything)
+            snap.OutboxDepth = new Kasir.Data.Repositories.SyncQueueRepository(_db).CountCloudUnsent(_outboxTables);
 
             foreach (var kv in TableMappings.All)
             {

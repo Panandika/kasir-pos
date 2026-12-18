@@ -281,12 +281,17 @@ public partial class ShellWindow : Window
             Console.Error.WriteLine($"HelpSyncService startup failed: {ex.Message}");
         }
 
+        // Cloud uploader inside the POS: off unless config cloud_upload_enabled is on.
+        // Returns at once; runs on its own thread and connection, never touches the UI.
+        CloudUploadService.StartInBackground();
+
         NavigationService.ReplaceRoot(new LoginView());
     }
 
     protected override void OnClosed(EventArgs e)
     {
         try { _shellCts.Cancel(); } catch { }
+        CloudUploadService.RequestStop();
         base.OnClosed(e);
     }
 }

@@ -24,6 +24,29 @@ namespace Kasir.CloudSync.Tests.Health
         }
 
         [Test]
+        public void Outbox_Depth_Counts_Only_The_Shipped_Tables_And_Rows_Meant_For_Upload()
+        {
+            using var db = TestDb.Create();
+            using (var cmd = db.CreateCommand())
+            {
+                cmd.CommandText = @"
+                    DELETE FROM sync_queue;
+                    INSERT INTO sync_queue (register_id, table_name, record_key, operation)
+                    VALUES ('01','sales','KLR-01-2612-0001','I'), ('01','sales','KLR-01-2612-0002','I'),
+                           ('01','products','A','I'), ('01','products','B','U'), ('01','products','C','D');
+                    INSERT INTO sync_queue (register_id, table_name, record_key, operation, cloud_synced)
+                    VALUES ('01','sales','GHIST-20260101','U', 2);";
+                cmd.ExecuteNonQuery();
+            }
+            Func<DateTime> now = () => new DateTime(2026, 12, 16, 10, 0, 0, DateTimeKind.Utc);
+
+            new HealthService(db, now, new[] { "sales" }).Snapshot().OutboxDepth
+                .Should().Be(2, "products are never shipped, and a row marked not for upload waits for nothing");
+            new HealthService(db, now).Snapshot().OutboxDepth
+                .Should().Be(5, "no scope given: every unsent row, as before");
+        }
+
+        [Test]
         public void Outbox_Depth_Above_Critical_Adds_CRITICAL_Alert()
         {
             var snap = new HealthSnapshot

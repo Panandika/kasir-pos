@@ -20,21 +20,27 @@ namespace Kasir.CloudSync.Snapshot
     //     strings where the schema allows it. Postgres NULL stays NULL, empty
     //     string stays empty string.
     //   * BigintMoney values are stored as cents in both worlds; no scaling.
+    //   * sale_items.quantity IS rescaled: the cloud holds it x100, the till plain units
+    //     (SaleLineQuantity). A value that is not a multiple of 100 is rounded (and counted
+    //     in the optional tally) on a legacy journal, and throws QuantityScaleException on a
+    //     journal a till wrote.
     //
     // PRD story: US-P2-1
     public static class ReverseRowMapper
     {
         public static IDictionary<string, object> FromReader(
             TableMapping mapping,
-            NpgsqlDataReader reader)
+            NpgsqlDataReader reader,
+            LegacyRoundingTally tally = null)
         {
-            return FromReaderCore(mapping, reader);
+            return FromReaderCore(mapping, reader, tally);
         }
 
         // Test seam: works with any DbDataReader for in-memory unit tests.
         internal static IDictionary<string, object> FromReaderCore(
             TableMapping mapping,
-            DbDataReader reader)
+            DbDataReader reader,
+            LegacyRoundingTally tally = null)
         {
             if (mapping == null) throw new ArgumentNullException(nameof(mapping));
             if (reader == null) throw new ArgumentNullException(nameof(reader));
@@ -55,6 +61,10 @@ namespace Kasir.CloudSync.Snapshot
                     continue;
                 }
                 result[col.Name] = MapValue(col.Kind, reader, ordinal, col.Name, mapping.TableName);
+                if (SaleLineQuantity.Applies(mapping.TableName, col.Name))
+                    result[col.Name] = SaleLineQuantity.ToTill(
+                        Convert.ToInt64(result[col.Name], CultureInfo.InvariantCulture),
+                        ReadText(reader, "journal_no"), ReadLong(reader, "id"), tally);
             }
             return result;
         }
@@ -127,6 +137,19 @@ namespace Kasir.CloudSync.Snapshot
                     throw new InvalidOperationException(
                         $"Unexpected TIMESTAMPTZ runtime type {raw.GetType().FullName}");
             }
+        }
+
+        // Only for the error text of a refused row: best effort, never throws.
+        private static string ReadText(DbDataReader reader, string column)
+        {
+            int o = FindOrdinal(reader, column);
+            return o < 0 || reader.IsDBNull(o) ? null : Convert.ToString(reader.GetValue(o), CultureInfo.InvariantCulture);
+        }
+
+        private static long ReadLong(DbDataReader reader, string column)
+        {
+            int o = FindOrdinal(reader, column);
+            return o < 0 || reader.IsDBNull(o) ? 0 : Convert.ToInt64(reader.GetValue(o), CultureInfo.InvariantCulture);
         }
 
         private static int FindOrdinal(DbDataReader reader, string column)

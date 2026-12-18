@@ -63,11 +63,16 @@ namespace Kasir.CloudSync.Tests.TestHelpers
             return Task.FromResult(rows.Count);
         }
 
+        // Runs inside every UpsertMatchingAsync call after the call was accepted (before the rows are
+        // evaluated): lets a test change local state at the moment the cloud is being asked.
+        public Action OnUpsertMatching { get; set; }
+
         public Task<IReadOnlyCollection<long>> UpsertMatchingAsync(TableMapping mapping,
             IReadOnlyCollection<IDictionary<string, object>> rows, IReadOnlyList<string> identityColumns,
             string returningColumn, CancellationToken ct)
         {
             Enter(rows.Count);
+            OnUpsertMatching?.Invoke();
             RejectDuplicateKeys(mapping, rows);
             var t = Table(mapping.TableName);
             var written = new List<long>();
@@ -105,6 +110,99 @@ namespace Kasir.CloudSync.Tests.TestHelpers
                 t[k] = new Dictionary<string, object>(r);
             }
             return Task.FromResult<IReadOnlyCollection<string>>(refused);
+        }
+        // ---- whole-sale upload (header + lines, one "transaction" per sale) ----
+
+        // The cloud sequence behind sale_items.id (dashboard 0093 starts above 1e12).
+        public const long FirstLineId = 1_000_000_000_001L;
+        public long NextLineId { get; set; } = FirstLineId;
+
+        // Product codes the stand-in cloud rejects (like the FK to products): the sale is
+        // rolled back whole and reported Rejected.
+        public HashSet<string> RejectedProducts { get; } = new HashSet<string>();
+
+        // Throws after this many sales completed, like a link that drops mid-batch.
+        public int? FailAfterSales { get; set; }
+
+        public int LineInsertStatements { get; private set; }
+        public int UploadSalesCalls { get; private set; }
+
+        // The database role lacks a privilege (SQLSTATE 42501): the whole upload call throws.
+        public string PermissionDeniedMessage { get; set; }
+
+        public Task UploadSalesAsync(TableMapping headerMapping, TableMapping lineMapping,
+            IReadOnlyList<SaleUpload> sales, IReadOnlyList<string> identityColumns,
+            Action<SaleUploadResult> onResult, CancellationToken ct)
+        {
+            UploadSalesCalls++;
+            Enter(sales.Count);
+            if (PermissionDeniedMessage != null)
+                throw new CloudPermissionException(PermissionDeniedMessage, new InvalidOperationException("42501"));
+            var headers = Table(headerMapping.TableName);
+            var lines = Table(lineMapping.TableName);
+            int completed = 0;
+            foreach (var sale in sales)
+            {
+                if (FailAfterSales.HasValue && completed >= FailAfterSales.Value)
+                    throw new InvalidOperationException("simulated Supabase outage mid-batch");
+
+                string key = Key(headerMapping, sale.Header);
+                if (headers.TryGetValue(key, out var existing)
+                    && identityColumns.Any(c => !Equals(existing.TryGetValue(c, out var v) ? v : null, sale.Header[c])))
+                {
+                    onResult(new SaleUploadResult
+                    {
+                        JournalNo = sale.JournalNo, Outcome = SaleUploadOutcome.Refused, Refusal = SaleRefusal.Header
+                    });
+                    completed++;
+                    continue;
+                }
+                if (sale.Lines.Any(l => RejectedProducts.Contains(Convert.ToString(l["product_code"]))))
+                {
+                    onResult(new SaleUploadResult
+                    {
+                        JournalNo = sale.JournalNo, Outcome = SaleUploadOutcome.Rejected,
+                        Error = "23503: fk_sale_items_product"
+                    });
+                    completed++;
+                    continue;
+                }
+
+                var cloudLines = lines.Values
+                    .Where(l => Convert.ToString(l["journal_no"]) == sale.JournalNo)
+                    .OrderBy(l => Convert.ToInt64(l["id"]))
+                    .ToList();
+                bool same = cloudLines.Count == sale.Lines.Count
+                    && cloudLines.Zip(sale.Lines, (c, l) =>
+                        SaleUploadShape.LineCompareColumns.All(col => Equals(c[col], l[col]))).All(x => x);
+                // Insert-once, like GenericSink: no cloud lines -> insert; same -> nothing; else the
+                // whole sale (header included) is refused and nothing is written.
+                if (sale.Lines.Count > 0 && cloudLines.Count > 0 && !same)
+                {
+                    onResult(new SaleUploadResult
+                    {
+                        JournalNo = sale.JournalNo, Outcome = SaleUploadOutcome.Refused, Refusal = SaleRefusal.Lines
+                    });
+                    completed++;
+                    continue;
+                }
+
+                headers[key] = new Dictionary<string, object>(sale.Header);
+                bool insert = sale.Lines.Count > 0 && cloudLines.Count == 0;
+                if (insert)
+                {
+                    LineInsertStatements++;
+                    foreach (var l in sale.Lines)
+                    {
+                        long id = NextLineId++;
+                        var row = new Dictionary<string, object>(l) { ["id"] = id };
+                        lines[id.ToString()] = row;
+                    }
+                }
+                onResult(new SaleUploadResult { JournalNo = sale.JournalNo, Outcome = SaleUploadOutcome.Written, LinesInserted = insert });
+                completed++;
+            }
+            return Task.CompletedTask;
         }
     }
 }

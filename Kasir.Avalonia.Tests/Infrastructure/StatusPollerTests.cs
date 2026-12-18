@@ -92,9 +92,15 @@ public class StatusPollerTests
         using (var conn = DbConnection.CreateConnection())
         using (var cmd = conn.CreateCommand())
         {
+            // The depth counts what the uploader ships (sales), not queued products, and not rows
+            // marked not for upload (cloud_synced = 2).
             cmd.CommandText = @"INSERT INTO sync_queue (register_id, table_name, record_key, operation)
-                                VALUES ('01','products','A','I'), ('01','products','B','U'), ('01','products','C','D');
-                                SELECT COUNT(*) FROM sync_queue WHERE cloud_synced=0;";
+                                VALUES ('01','sales','KLR-01-2612-0001','I'), ('01','sales','KLR-01-2612-0002','U'),
+                                       ('01','sales','KLR-01-2612-0003','I'),
+                                       ('01','products','A','I'), ('01','products','B','U');
+                                INSERT INTO sync_queue (register_id, table_name, record_key, operation, cloud_synced)
+                                VALUES ('01','sales','GHIST-20260101','U', 2);
+                                SELECT COUNT(*) FROM sync_queue WHERE cloud_synced=0 AND table_name = 'sales';";
             expected = (long)cmd.ExecuteScalar()!;
         }
         Assert.That(expected, Is.GreaterThanOrEqualTo(3));

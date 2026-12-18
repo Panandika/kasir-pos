@@ -26,8 +26,13 @@ namespace Kasir.CloudSync.Push
     //   failure it stays, and the same rows are retried next tick.
     // - Replay is idempotent: rows are UPSERTed on the cloud primary key, so a crash
     //   between the upsert and the watermark write re-sends identical rows.
-    // - stock_movements ids >= 5,000,000,000 are dashboard-originated (PullService,
-    //   WP-04, reserved range OB-13) and are never pushed back (circular flow, PV-3).
+    // - stock_movements ids >= 5,000,000,000 are website-request movements (PullService /
+    //   PosRequestApplier, WP-04, reserved range OB-13: goods receipts, returns, opname
+    //   adjustments). They are never pushed by the main or unregistered-band pass. Only when
+    //   both cloud_upload_enabled and cloud_push_dashboard_movements are on, their OWN pass
+    //   (StockMovementsDashboardWatermarkKey, from the start of the range) pushes them
+    //   through the same identity-guarded upsert. No loop: the pull reads pos_stock_requests
+    //   only, and nothing on the website turns a stock_movements row into a request.
     // - stock_movements rows with qty_in = qty_out = 0 carry no stock and are skipped.
     // - A stock_movements id already held in the cloud by a DIFFERENT row (a legacy
     //   32-bit row-hash id equal to a POS rowid, or a reissued id after a stale restore)
@@ -36,9 +41,12 @@ namespace Kasir.CloudSync.Push
     //   The ledger is insert-only (nothing UPDATEs stock_movements), so a re-send of one
     //   movement always carries the same values and matches; a different movement under
     //   the same id does not. Refused ids are logged and kept in config
-    //   (cloud_push_conflicts_stock_movements, newest 500); they are NOT retried and NOT
-    //   re-keyed, and the watermark still moves past them so one collision cannot stall
-    //   the push forever.
+    //   (cloud_push_conflicts_stock_movements, cloud_push_conflicts_stock_movements_dash,
+    //   newest 500 each) and the watermark still moves past them so one collision cannot stall
+    //   the push. With cloud_upload_enabled on they are RESOLVED, not skipped, by
+    //   ResolveConflictsAsync (WatermarkPusher.Conflicts.cs): asked again under the same id
+    //   (same movement -> accepted; the cloud still holds a different one -> re-keyed to the
+    //   next free id of the till's own range, then pushed by the normal pass).
     // - Only ids this till may push are read, in two passes with their OWN watermarks:
     //     main pass (StockMovementsWatermarkKey): legacy ids (<= PosIdRange.Base) and this
     //       register's own sub-range;
@@ -56,7 +64,7 @@ namespace Kasir.CloudSync.Push
     //   touches status / closed_at / closing_cash / expected_cash / cash_variance). A
     //   different shift under the same key (a restored till restarting its ids) is
     //   refused, remembered in cloud_push_conflicts_shifts, and not re-sent.
-    public class WatermarkPusher
+    public partial class WatermarkPusher
     {
         public const string StockMovementsTable = "stock_movements";
         public const string ShiftsTable = "shifts";
@@ -66,9 +74,16 @@ namespace Kasir.CloudSync.Push
         // guarded upsert, a separate read position.
         public const string StockMovementsUnregisteredWatermarkKey = "cloud_push_wm_stock_movements_unreg";
         public const string ShiftsWatermarkKey = "cloud_push_wm_shifts";
+        // Own watermark for the website-request range (ids >= StockMovementRepository.DashboardIdFloor:
+        // goods receipts, returns and opname adjustments PosRequestApplier wrote). Starts at the
+        // beginning of that range; same guarded upsert; its own conflict list.
+        public const string StockMovementsDashboardWatermarkKey = "cloud_push_wm_stock_movements_dash";
         public const string OpenShiftsKey = "cloud_push_open_shifts";
         public const string ConflictsKey = "cloud_push_conflicts_stock_movements";
+        public const string DashboardConflictsKey = "cloud_push_conflicts_stock_movements_dash";
         public const string ShiftConflictsKey = "cloud_push_conflicts_shifts";
+        // The register id the main stock watermark was advanced for (see AlignMainWatermarkWithRegister).
+        public const string StockWatermarkRegisterKey = "cloud_push_wm_stock_movements_register";
 
         // Cap on remembered conflict ids so the config value cannot grow unbounded.
         internal const int MaxRememberedConflicts = 500;
@@ -103,6 +118,14 @@ namespace Kasir.CloudSync.Push
         }
 
         public static string WatermarkKeyFor(string tableName) => "cloud_push_wm_" + tableName;
+
+        // The cloud upload switch (config cloud_upload_enabled), read on every call. Off: this
+        // class does what it did before the switch existed (main and unregistered-band passes,
+        // shifts, refused ids only recorded). On: also the register-change clamp and
+        // ResolveConflictsAsync. The website-request pass needs the second switch as well
+        // (cloud_push_dashboard_movements).
+        public bool CloudUploadEnabled => Kasir.Sync.SyncConfig.IsCloudUploadEnabled(_config);
+        public bool DashboardMovementPushEnabled => Kasir.Sync.SyncConfig.IsDashboardMovementPushEnabled(_config);
 
         // One batch. Returns what happened; never throws for a sink failure (the
         // result is Failed and the watermark is unchanged), so the worker can carry on
@@ -150,6 +173,11 @@ namespace Kasir.CloudSync.Push
         private async Task<PushResult> PushStockMovementsAsync(string watermarkKey, int batchSize, CancellationToken ct)
         {
             long wm = ReadWatermark(watermarkKey);
+            bool dashboardPass = watermarkKey == StockMovementsDashboardWatermarkKey;
+            // The website-request range stays untouched until both switches are on.
+            if (dashboardPass && !DashboardMovementPushEnabled)
+                return new PushResult { Table = StockMovementsTable, WatermarkBefore = wm, WatermarkAfter = wm };
+            if (watermarkKey == StockMovementsWatermarkKey && CloudUploadEnabled) wm = AlignMainWatermarkWithRegister(wm);
             var result = new PushResult { Table = StockMovementsTable, WatermarkBefore = wm, WatermarkAfter = wm };
 
             var rows = new List<IDictionary<string, object>>();
@@ -158,7 +186,11 @@ namespace Kasir.CloudSync.Push
             using (var cmd = _db.CreateCommand())
             {
                 string eligible;
-                if (watermarkKey == StockMovementsUnregisteredWatermarkKey)
+                if (dashboardPass)
+                {
+                    eligible = "1 = 1"; // the whole range above the floor
+                }
+                else if (watermarkKey == StockMovementsUnregisteredWatermarkKey)
                 {
                     eligible = "id > @unregLo";
                     cmd.Parameters.AddWithValue("@unregLo", PosIdRange.UnregisteredLo);
@@ -174,13 +206,13 @@ namespace Kasir.CloudSync.Push
                 }
                 cmd.CommandText =
                     @"SELECT * FROM stock_movements
-                      WHERE id > @wm AND id < @floor AND " + eligible + @"
+                      WHERE id > @wm AND " + (dashboardPass ? "id >= @floor" : "id < @floor") + " AND " + eligible + @"
                         AND (qty_in <> 0 OR qty_out <> 0)
                       ORDER BY id ASC
                       LIMIT @batch";
                 cmd.Parameters.AddWithValue("@wm", wm);
-                // OB-13: ids >= the floor are dashboard-originated (PullService, WP-04) and are
-                // never pushed back. Single source of truth: StockMovementRepository.
+                // OB-13: ids >= the floor are website-request movements (PullService, WP-04): only the
+                // dashboard pass reads them. Single source of truth: StockMovementRepository.
                 cmd.Parameters.AddWithValue("@floor", StockMovementRepository.DashboardIdFloor);
                 cmd.Parameters.AddWithValue("@batch", batchSize);
                 using var reader = cmd.ExecuteReader();
@@ -226,9 +258,11 @@ namespace Kasir.CloudSync.Push
             if (result.Conflicts.Count > 0)
             {
                 _logger?.LogError(
-                    "stock_movements ids already held in the cloud by a different movement, NOT pushed: {Ids}",
+                    CloudUploadEnabled
+                        ? "stock_movements ids already held in the cloud by a different movement, NOT pushed yet (they are asked again and re-keyed): {Ids}"
+                        : "stock_movements ids already held in the cloud by a different movement, NOT pushed: {Ids}",
                     string.Join(",", result.Conflicts));
-                RememberConflicts(ConflictsKey, result.Conflicts);
+                RememberConflicts(dashboardPass ? DashboardConflictsKey : ConflictsKey, result.Conflicts);
             }
 
             WriteWatermark(watermarkKey, maxSeen);
@@ -323,7 +357,9 @@ namespace Kasir.CloudSync.Push
             if (result.Conflicts.Count > 0)
             {
                 _logger?.LogError(
-                    "shifts already held in the cloud as a different shift under the same (register_id, id), NOT pushed: {Ids}",
+                    CloudUploadEnabled
+                        ? "shifts already held in the cloud as a different shift under the same (register_id, id), NOT pushed yet (re-keyed once closed): {Ids}"
+                        : "shifts already held in the cloud as a different shift under the same (register_id, id), NOT pushed: {Ids}",
                     string.Join(",", result.Conflicts));
                 RememberConflicts(ShiftConflictsKey, result.Conflicts);
             }
@@ -350,6 +386,49 @@ namespace Kasir.CloudSync.Push
             var row = RowMapper.FromReader(mapping, reader, out var warnings);
             foreach (var w in warnings) _logger?.LogWarning("{Warning}", w);
             return row;
+        }
+
+        // The main watermark is one position in id space, but the ids this pass may push depend
+        // on config register_id (its own sub-range). If register_id is changed by hand, the new
+        // register's range can lie BELOW the old watermark (register 02 -> 01), so rows already
+        // waiting in it would never be read. The register the watermark belongs to is
+        // remembered; when it differs the watermark is pulled back to the start of the new
+        // register's range (re-sending rows is idempotent: the guarded upsert accepts a row that
+        // is the same movement). The first time (nothing remembered, an existing till) the
+        // current register is adopted without moving anything.
+        //
+        // What this does NOT do: stock lines written under the OLD register id that were not
+        // uploaded yet stay outside the new id range and are not read again. A till's number
+        // should be changed by re-pairing it (which restores from the cloud), not by editing
+        // register_id; the warning below says so once, when the change is detected. Sales
+        // written under the old id are held unsent by OutboxRouter.SeparateOwnSales (its own
+        // warning names them); the text here covers both.
+        private long AlignMainWatermarkWithRegister(long wm)
+        {
+            string register = _config.Get("register_id") ?? PosIdRange.DefaultRegisterId;
+            // Not 0..99: this pass pushes nothing for it (empty range) and the id says nothing
+            // about which register the watermark belongs to.
+            if (!PosIdRange.TryForRegister(register, out long lo, out _)) return wm;
+            string remembered = _config.Get(StockWatermarkRegisterKey);
+            if (string.Equals(remembered, register, StringComparison.Ordinal)) return wm;
+
+            if (!string.IsNullOrEmpty(remembered))
+            {
+                // Said once: the remembered register is replaced below.
+                _logger?.LogWarning(
+                    "register_id was changed from {Old} to {New} without re-pairing this till. Stock lines written under the old register id that were not uploaded yet are NOT uploaded any more, and sales written under it are not uploaded either: they stay in the queue and the unsent count stays above zero until the till is re-paired. The supported way to change a till's number is to re-pair it (cloud import with a new pair code), not to edit register_id.",
+                    remembered, register);
+                if (wm > lo)
+                {
+                    _logger?.LogWarning(
+                        "The stock_movements watermark {Wm} is moved back to {Lo}, the start of the new register's id range, so that range is read",
+                        wm, lo);
+                    WriteWatermark(StockMovementsWatermarkKey, lo);
+                    wm = lo;
+                }
+            }
+            _config.Set(StockWatermarkRegisterKey, register);
+            return wm;
         }
 
         internal long ReadWatermark(string key)

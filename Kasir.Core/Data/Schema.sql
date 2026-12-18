@@ -597,8 +597,14 @@ CREATE TABLE sale_items (
     sub_code        TEXT    DEFAULT '',         -- SUB C(15)
     product_code    TEXT    NOT NULL,           -- INV C(20)
     remark          TEXT,                       -- REMARK C(30)
-    quantity        INTEGER NOT NULL DEFAULT 0, -- QTY N(13,2) × 100
-    qty_box         INTEGER DEFAULT 0,         -- QDUS N(8,2) × 100
+    -- quantity: PLAIN UNITS for every line this POS writes (SaleRepository.InsertItem,
+    -- SalesService; StockQty.ToLedger turns them into the x100 stock ledger). The cloud
+    -- (and the legacy FoxPro QTY N(13,2), as migrated) is x100: the cloud uploader
+    -- multiplies by 100 on the way up and ReverseRowMapper divides by 100 when a snapshot
+    -- is built for a till (it refuses a till-written line whose cloud value is not a multiple
+    -- of 100, and rounds a legacy line's to the nearest whole unit).
+    quantity        INTEGER NOT NULL DEFAULT 0,
+    qty_box         INTEGER DEFAULT 0,         -- QDUS N(8,2) × 100 (not written by the POS)
     value           INTEGER NOT NULL DEFAULT 0, -- VAL N(15,2) × 100
     cogs            INTEGER DEFAULT 0,         -- HPP N(17,0) × 100
     group_code      TEXT    DEFAULT '',         -- GROUP C(1)
@@ -1204,7 +1210,9 @@ CREATE TABLE sync_queue (
                            CHECK(status IN ('pending','synced','failed')),
     retry_count     INTEGER NOT NULL DEFAULT 0,
     last_error      TEXT,
-    -- Cloud sync bookkeeping (Phase 6 cloud-sync; orthogonal to LAN status/synced_at above)
+    -- Cloud sync bookkeeping (Phase 6 cloud-sync; orthogonal to LAN status/synced_at above).
+    -- cloud_synced: 0 = waiting for the cloud, 1 = uploaded, 2 = never meant for the cloud
+    -- (a sale journal this register did not write; see SyncQueueRepository.MarkCloudNotForUpload).
     cloud_synced    INTEGER NOT NULL DEFAULT 0,
     cloud_synced_at TEXT
 );

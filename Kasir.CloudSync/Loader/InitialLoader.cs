@@ -21,6 +21,8 @@ namespace Kasir.CloudSync.Loader
     //   dotnet run --project Kasir.CloudSync -- --initial-load
     //
     // Phases of the load:
+    //   0. Refuse to run when any target table already holds rows (a populated cloud is never
+    //      loaded over: nothing is truncated, nothing is written)
     //   1. Disable FK enforcement (SET session_replication_role = replica)
     //   2. For each table in LoadOrder, COPY-or-INSERT all SQLite rows
     //   3. Re-enable FK (SET session_replication_role = origin)
@@ -101,6 +103,17 @@ namespace Kasir.CloudSync.Loader
 
             await using var pg = new NpgsqlConnection(_pgConnectionString);
             await pg.OpenAsync(ct).ConfigureAwait(false);
+
+            // 2) The cloud must be empty. This loader raw-copies the till's rows (ids, quantities
+            //    and all) and has no way to merge with rows that are already there.
+            var notEmpty = await FindNonEmptyTablesAsync(pg, LoadOrder, ct).ConfigureAwait(false);
+            if (notEmpty.Count > 0)
+            {
+                _logger.LogError(
+                    "Initial load REFUSED: the target already holds rows in {Tables}. This loader only fills an EMPTY database; it never truncates or merges. Nothing was changed.",
+                    string.Join(", ", notEmpty));
+                return new InitialLoadResult { Mismatches = -1 };
+            }
 
             await SetReplicationRole(pg, "replica", ct).ConfigureAwait(false);
             _logger.LogInformation("FK constraints disabled (session_replication_role=replica)");
@@ -232,15 +245,7 @@ namespace Kasir.CloudSync.Loader
             }
             long sqliteCount = rows.Count;
 
-            // Truncate the target table first so this command is idempotent.
-            // For Phase C "fresh load on an empty Supabase project" this is safe;
-            // for re-runs it ensures clean state. If anyone uses this against a
-            // populated Supabase they'll see the warning in the runbook.
-            await using (var trunc = pg.CreateCommand())
-            {
-                trunc.CommandText = $"TRUNCATE {mapping.TableName} CASCADE;";
-                await trunc.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
+            // The target table is empty (checked before anything is written): no truncate.
 
             // Ship in batches of 1000 via parameterised UPSERT (UpsertSqlBuilder).
             // NpgsqlBinaryImporter (COPY) would be faster but needs per-column
@@ -271,6 +276,29 @@ namespace Kasir.CloudSync.Loader
                 pgCount = (long)(await c.ExecuteScalarAsync(ct).ConfigureAwait(false));
             }
             return (sqliteCount, pgCount);
+        }
+
+        // The tables, out of those given, that hold at least one row. A table that does not exist
+        // holds none (the load itself reports it). Reads only.
+        internal static async Task<List<string>> FindNonEmptyTablesAsync(
+            NpgsqlConnection pg, IEnumerable<string> tables, CancellationToken ct)
+        {
+            var notEmpty = new List<string>();
+            foreach (var table in tables)
+            {
+                if (TableMappings.Get(table) == null) continue;
+                try
+                {
+                    await using var cmd = pg.CreateCommand();
+                    cmd.CommandText = $"SELECT EXISTS (SELECT 1 FROM {table});";
+                    if ((bool)(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false))) notEmpty.Add(table);
+                }
+                catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable)
+                {
+                    // not there, so no rows
+                }
+            }
+            return notEmpty;
         }
 
         private static async Task SetReplicationRole(NpgsqlConnection pg, string role, CancellationToken ct)
