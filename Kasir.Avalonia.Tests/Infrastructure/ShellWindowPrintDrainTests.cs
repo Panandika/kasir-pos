@@ -1,3 +1,4 @@
+using Kasir.Avalonia.Infrastructure;
 using System;
 using System.Diagnostics;
 using System.Threading;
@@ -15,6 +16,10 @@ namespace Kasir.Avalonia.Tests.Infrastructure;
 public class ShellWindowPrintDrainTests
 {
     private static readonly PrintQueue Queue = PrintQueue.Current;
+
+    // The program waits once per run; each test here is its own "run".
+    [SetUp]
+    public void FreshExitWait() => ExitWait.ResetForTests();
 
     private static ShellWindow OpenShell()
     {

@@ -264,8 +264,9 @@ because it can no longer tell "off on purpose" from "dead").
   well under a second with a working link. Any other wait the closing window adds
   (a print drain, say) must run beside it, not after it.
   The print drain does: both places that close the till (the `ShutdownRequested` handler in
-  `App.axaml.cs` and `ShellWindow.OnClosed`) call `ExitWait.Run()`, which runs the print drain
-  and the closing signal together under one 3.5 second bound; `RequestStop()` comes after it.
+  `App.axaml.cs` and `ShellWindow.OnClosed`) call `ExitWait.RunOnce()`, which runs the print drain
+  and the closing signal together under one 3.5 second bound, once per closing (a second
+  call within 30 seconds does not wait again); `RequestStop()` comes after it in both places.
 - **Never in the way.** Own loop, own SQLite connection per beat (read-only, a
   2 second lock wait, no durability setting: it only reads), own Postgres connection
   with 8 second limits; a beat that fails or hangs is cut and the next one comes a

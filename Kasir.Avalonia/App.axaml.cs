@@ -36,7 +36,7 @@ public partial class App : Application
             // Windows shutting down or logging off ends the session through here (the window may
             // not get to close first); an ordinary exit passes here too. Nothing in the POS cancels
             // a shutdown, so reaching this means the till is being closed. Once only.
-            desktop.ShutdownRequested += (_, _) => ExitWait.Run();
+            desktop.ShutdownRequested += (_, _) => { ExitWait.RunOnce(); CloudUploadService.RequestStop(); };
         }
 
         // Footer status models — best-effort, must not block UI thread.

@@ -296,7 +296,7 @@ public partial class ShellWindow : Window
         // A receipt still going to the printer and the "normal close" message to the website get
         // a few seconds, side by side; after that the program exits anyway. Only then is the
         // uploader told to stop.
-        ExitWait.Run();
+        ExitWait.RunOnce();
         CloudUploadService.RequestStop();
         try { PrinterStatusModel.Current.Stop(); } catch { }
         base.OnClosed(e);
