@@ -179,4 +179,27 @@ public class ProductViewTestRegisterTests
 
         Assert.That(Stored().Price2, Is.EqualTo(tier + 500));
     }
+
+    // A person's edit must never read as the cloud pull's (changed_by 0): the pull's price catch-up
+    // treats a row last written by the pull as unedited and may overwrite it.
+    [AvaloniaTest]
+    public void OnAnotherRegister_TheWholesaleSavePath_StampsTheSessionUserAsTheEditor()
+    {
+        OpenAndEdit("01");
+        var db = DbConnection.GetConnection();
+        SqlHelper.ExecuteNonQuery(db, "UPDATE products SET changed_by = 0 WHERE product_code = @code",
+            SqlHelper.Param("@code", _code));
+        var field = typeof(ProductView).GetField("_currentProduct", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var loaded = Stored();
+        Assert.That(loaded.ChangedBy, Is.EqualTo(0), "precondition: the loaded product carries the pull's editor");
+        loaded.Price2 += 500;
+        field.SetValue(_view, loaded);
+
+        typeof(ProductView).GetMethod("SaveWholesaleTiers", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(_view, new object[] { NavigationService.Owner! });
+        Pump();
+
+        Assert.That(Stored().Price2, Is.EqualTo(loaded.Price2));
+        Assert.That(Stored().ChangedBy, Is.EqualTo(1));
+    }
 }

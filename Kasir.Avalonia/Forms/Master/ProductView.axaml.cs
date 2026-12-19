@@ -275,6 +275,7 @@ public partial class ProductView : UserControl
         {
             if (_currentProduct != null && _currentProduct.Id != 0)
             {
+                _currentProduct.ChangedBy = _userId;
                 _productRepo.Update(_currentProduct, writeCostPrice: false);
                 LoadGrid();
             }

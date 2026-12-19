@@ -18,6 +18,26 @@ namespace Kasir.CloudSync.Pull
         AlreadyApplied
     }
 
+    // What the post-restore price catch-up (PosRequestApplier.CatchUpPrice) did with one price.
+    public enum PriceCatchUpOutcome
+    {
+        // The price was written (with its price_history row) and the change recorded as applied.
+        Applied,
+        // The till already held the website's price; only the change was recorded as applied.
+        AlreadyHeld,
+        // Recorded as applied here earlier, or a newer change of the product is: nothing to do.
+        AlreadyApplied,
+        // The website's price is no longer this change's price (a newer change is pending or was
+        // refused and put back): replaying it would move the price the wrong way.
+        WebsiteMovedOn,
+        // The product's price was edited on this till since the restore: that edit stays.
+        EditedOnTill,
+        // The product is not in this database (yet): retried on a later tick.
+        ProductMissing,
+        // Nothing to bring back: a non-stock code, an unreadable or out-of-range price, register 99.
+        NotApplicable
+    }
+
     // The request cannot be applied (yet). Nothing was written. Deferred = a
     // prerequisite is missing locally (e.g. the product of a NEW_PRODUCT not applied
     // yet) and a later tick may succeed; otherwise the request data is invalid.
@@ -66,6 +86,7 @@ namespace Kasir.CloudSync.Pull
         private readonly ProductRepository _products;
         private readonly StockMovementRepository _movements;
         private readonly PayablesRepository _payables;
+        private readonly PriceHistoryRepository _priceHistory;
         private readonly InventoryService _inventory;
 
         public PosRequestApplier(SqliteConnection db)
@@ -75,8 +96,17 @@ namespace Kasir.CloudSync.Pull
             _products = new ProductRepository(db);
             _movements = new StockMovementRepository(db);
             _payables = new PayablesRepository(db);
+            _priceHistory = new PriceHistoryRepository(db);
             _inventory = new InventoryService(db);
         }
+
+        // What the last Apply() reports back for the request beyond "applied": a PRICE_CHANGE that wrote
+        // no price says 'superseded' (a newer change was already applied here) or 'same_price' (the
+        // price is already held); null otherwise. Read it right after Apply returns Applied.
+        public string LastOutcomeNote { get; private set; }
+
+        public const string OutcomeSuperseded = "superseded";
+        public const string OutcomeSamePrice = "same_price";
 
         public bool IsApplied(PosStockRequest r)
         {
@@ -89,6 +119,7 @@ namespace Kasir.CloudSync.Pull
         public ApplyOutcome Apply(PosStockRequest r)
         {
             if (r == null) throw new ArgumentNullException(nameof(r));
+            LastOutcomeNote = null;
             if (string.IsNullOrWhiteSpace(r.RequestKind) || string.IsNullOrWhiteSpace(r.IdempotencyKey))
                 throw Invalid(r, "request_kind and idempotency_key are required");
 
@@ -152,6 +183,7 @@ namespace Kasir.CloudSync.Pull
                 case PosRequestKinds.ProductStatus: return ApplyProductStatus(r);
                 case PosRequestKinds.NewProduct: return ApplyNewProduct(r);
                 case PosRequestKinds.ProductPack: return ApplyProductPack(r);
+                case PosRequestKinds.PriceChange: return ApplyPriceChange(r);
                 case PosRequestKinds.BarcodeLink: return null; // POS has no barcode table (Migration_005)
                 default: throw Invalid(r, "unknown request_kind " + r.RequestKind);
             }
@@ -550,7 +582,7 @@ namespace Kasir.CloudSync.Pull
 
             // A newer pack for this product is already here (requests applied out of
             // order after a retry): this older one must not put its pack back.
-            if (NewerPackApplied(r)) return null;
+            if (NewerChangeApplied(r)) return null;
 
             var current = SqlHelper.ExecuteScalar<string>(_db,
                 "SELECT COALESCE(unit2, '') || '|' || COALESCE(conversion1, 100) FROM products WHERE product_code = @code",
@@ -571,9 +603,10 @@ namespace Kasir.CloudSync.Pull
             return null;
         }
 
-        // Keys are 'PRODUCT_PACK:<code>:<yyyyMMddHHmmssffffff>' (dashboard 0075): within one
-        // product the key order is the change order.
-        private bool NewerPackApplied(PosStockRequest r)
+        // Keys are 'PRODUCT_PACK:<code>:<yyyyMMddHHmmssffffff>' (dashboard 0075) and
+        // 'PRICE_CHANGE:<code>:<...>' (dashboard 0095): within one product the key order is the
+        // change order, and the time in it is website time.
+        private bool NewerChangeApplied(PosStockRequest r)
         {
             string key = r.IdempotencyKey ?? "";
             int cut = key.LastIndexOf(':');
@@ -583,9 +616,230 @@ namespace Kasir.CloudSync.Pull
                 @"SELECT COUNT(*) FROM applied_requests
                   WHERE request_kind = @k AND substr(idempotency_key, 1, length(@prefix)) = @prefix
                     AND length(idempotency_key) = length(@key) AND idempotency_key > @key",
-                SqlHelper.Param("@k", PosRequestKinds.ProductPack),
+                SqlHelper.Param("@k", r.RequestKind),
                 SqlHelper.Param("@prefix", prefix),
                 SqlHelper.Param("@key", key)) > 0;
+        }
+
+        // ---------- PRICE_CHANGE (A5 / A6) ----------
+
+        // The most a selling price may be (x100 = Rp 100.000.000); the dashboard refuses more too.
+        private const long MaxSellingPrice = 10000000000L;
+
+        // A price set on the website: products.price, the price this till sells at. Only that column
+        // changes (price1..4 and the quantity breaks are other price levels and stay). The price is
+        // written with a price_history row, the way the till's own price change writes one, dated in
+        // website time (the request's happened_at, in store time), never from this machine's clock.
+        // trg_products_sync_u queues the changed row for the LAN sync and the cloud push, so the
+        // website sees the till hold the price it set.
+        //
+        // Applied only when no newer PRICE_CHANGE of the product was applied here before (a late
+        // older one is a no-op and is marked applied: the newer price is already in), and only when
+        // the price actually differs. Register 99 never changes a stored price: PullService does not
+        // pull there, and the request waits (is not rejected) if it ever gets this far.
+        private string ApplyPriceChange(PosStockRequest r)
+        {
+            string code = (r.ProductCode ?? "").Trim();
+            if (SalesService.IsNonStockItem(code))
+                throw Rejected(r, code + " is not a stock item (manual price code / category key); its price is typed at the till");
+            string blocked = _products.PriceChangeBlockedReason;
+            if (blocked != null)
+                throw new PosRequestApplyException(Describe(r) + ": " + blocked, deferred: true);
+            var product = RequireProduct(r);
+            long newPrice = ReadPriceChangePrice(r);
+
+            if (NewerChangeApplied(r))
+            {
+                LastOutcomeNote = OutcomeSuperseded;
+                return null;
+            }
+            long oldPrice = product.Price;
+            if (oldPrice == newPrice)
+            {
+                LastOutcomeNote = OutcomeSamePrice;
+                return null;
+            }
+
+            DateTime at = StoreWallClock(r.HappenedAt);
+            string docDate = DocDate(at);
+            _priceHistory.Insert(new PriceHistory
+            {
+                ProductCode = product.ProductCode,
+                DocDate = docDate,
+                Value = newPrice,
+                OldValue = oldPrice,
+                JournalNo = r.IdempotencyKey,
+                PeriodCode = Period(docDate)
+            });
+            _products.UpdateSellingPrice(product.ProductCode, newPrice, PullUserId,
+                at.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            return null;
+        }
+
+        // The price a PRICE_CHANGE asks for, or a Rejected exception saying why it can never be applied.
+        private static long ReadPriceChangePrice(PosStockRequest r)
+        {
+            var payload = PriceChangePayload(r);
+            long level = PayloadInteger(r, payload, "price_level") ?? throw Rejected(r, "payload.price_level is required");
+            if (level != 0)
+                throw Rejected(r, "price level " + level.ToString(CultureInfo.InvariantCulture) + " is not supported");
+            long newPrice = PayloadInteger(r, payload, "new_price") ?? throw Rejected(r, "payload.new_price (x100 whole rupiah) is required");
+            if (newPrice <= 0) throw Rejected(r, "payload.new_price must be more than 0");
+            if (newPrice % 100 != 0) throw Rejected(r, "payload.new_price must be a whole rupiah (a multiple of 100)");
+            if (newPrice > MaxSellingPrice) throw Rejected(r, "payload.new_price is above Rp 100.000.000");
+            return newPrice;
+        }
+
+        // Brings one product's price to what the website holds after a restore from a cloud snapshot
+        // (see PullService). `r` is the product's newest applied PRICE_CHANGE and `websitePrice` the
+        // price the website holds for the product right now. The price is written only when all of
+        // these hold, so a price never moves the wrong way:
+        //   - the change asks for exactly `websitePrice` (a change the website has moved on from,
+        //     or one it put back after a refusal, is not replayed);
+        //   - the change is not recorded here and no newer change of the product is;
+        //   - the till's price differs, and was not edited on this till since `restoredAt`
+        //     (see EditedSince for the evidence).
+        // A price that is written, and a price the till already holds, are recorded in
+        // applied_requests, so the newer-only rules hold afterwards. A row that needs nothing
+        // opens no transaction; the till's row is read again inside the transaction that writes,
+        // so an edit that lands in between wins. A transient SQLite error propagates (nothing is
+        // half written).
+        public PriceCatchUpOutcome CatchUpPrice(PosStockRequest r, long websitePrice, DateTime restoredAt)
+        {
+            if (r == null) throw new ArgumentNullException(nameof(r));
+            LastOutcomeNote = null;
+            if (r.RequestKind != PosRequestKinds.PriceChange || string.IsNullOrWhiteSpace(r.IdempotencyKey))
+                return PriceCatchUpOutcome.NotApplicable;
+            string code = (r.ProductCode ?? "").Trim();
+            if (code.Length == 0 || SalesService.IsNonStockItem(code) || _products.PriceChangeBlockedReason != null)
+                return PriceCatchUpOutcome.NotApplicable;
+
+            long newPrice;
+            try
+            {
+                newPrice = ReadPriceChangePrice(r);
+            }
+            catch (PosRequestApplyException)
+            {
+                return PriceCatchUpOutcome.NotApplicable;
+            }
+            if (newPrice != websitePrice) return PriceCatchUpOutcome.WebsiteMovedOn;
+            if (IsApplied(r) || NewerChangeApplied(r)) return PriceCatchUpOutcome.AlreadyApplied;
+
+            var stored = ReadStoredPrice(code);
+            if (stored == null) return PriceCatchUpOutcome.ProductMissing;
+            if (stored.Item1 != newPrice && EditedSince(stored.Item2, stored.Item3, restoredAt))
+                return PriceCatchUpOutcome.EditedOnTill;
+
+            using (var txn = _db.BeginTransaction())
+            {
+                try
+                {
+                    if (IsApplied(r))
+                    {
+                        txn.Rollback();
+                        return PriceCatchUpOutcome.AlreadyApplied;
+                    }
+                    // The row as it is now: a cashier edit since the read above must not be written over.
+                    stored = ReadStoredPrice(code);
+                    if (stored == null)
+                    {
+                        txn.Rollback();
+                        return PriceCatchUpOutcome.ProductMissing;
+                    }
+                    bool held = stored.Item1 == newPrice;
+                    if (!held && EditedSince(stored.Item2, stored.Item3, restoredAt))
+                    {
+                        txn.Rollback();
+                        return PriceCatchUpOutcome.EditedOnTill;
+                    }
+                    if (!held)
+                    {
+                        DateTime at = StoreWallClock(r.HappenedAt);
+                        string docDate = DocDate(at);
+                        _priceHistory.Insert(new PriceHistory
+                        {
+                            ProductCode = code,
+                            DocDate = docDate,
+                            Value = newPrice,
+                            OldValue = stored.Item1,
+                            JournalNo = r.IdempotencyKey,
+                            PeriodCode = Period(docDate)
+                        });
+                        _products.UpdateSellingPrice(code, newPrice, PullUserId,
+                            at.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+                    }
+                    SqlHelper.ExecuteNonQuery(_db,
+                        @"INSERT INTO applied_requests (request_kind, idempotency_key, request_id, journal_no)
+                          VALUES (@k, @key, @id, NULL)",
+                        SqlHelper.Param("@k", r.RequestKind),
+                        SqlHelper.Param("@key", r.IdempotencyKey),
+                        SqlHelper.Param("@id", r.Id.ToString()));
+                    txn.Commit();
+                    return held ? PriceCatchUpOutcome.AlreadyHeld : PriceCatchUpOutcome.Applied;
+                }
+                catch
+                {
+                    txn.Rollback();
+                    throw;
+                }
+            }
+        }
+
+        // The till's price of a product with who and when last wrote the row (changed_by -1 when
+        // nobody is recorded); null when the product is not here.
+        private Tuple<long, string, long> ReadStoredPrice(string code) =>
+            SqlHelper.QuerySingle(_db,
+                "SELECT price, changed_at, COALESCE(changed_by, -1) AS changed_by FROM products WHERE product_code = @code",
+                rd => Tuple.Create(SqlHelper.GetLong(rd, "price"), SqlHelper.GetString(rd, "changed_at"), SqlHelper.GetLong(rd, "changed_by")),
+                SqlHelper.Param("@code", code));
+
+        // True when a person on this till wrote the product row at or after the restore; the answer
+        // is "no" only on evidence, text that cannot be read counts as an edit (the safe answer is to
+        // leave the price). Not an edit:
+        //   - a time with an offset ("...Z"): the snapshot carries the website's clock, a till writes
+        //     "yyyy-MM-dd HH:mm:ss" in its own, so such a row came from the snapshot whatever this
+        //     till's clock says;
+        //   - a row the pull itself wrote (changed_by = PullUserId: a product it created, a status or
+        //     pack change, a price it set), which no user id equals (till users start at 1);
+        //   - no time at all.
+        // What is left is a local time compared with the restore time, both read from this till's clock.
+        private static bool EditedSince(string changedAt, long changedBy, DateTime restoredAt)
+        {
+            if (string.IsNullOrWhiteSpace(changedAt)) return false;
+            if (!DateTimeOffset.TryParse(changedAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var at))
+                return true;
+            if (DateParser.HasExplicitOffset(changedAt)) return false;
+            if (changedBy == PullUserId) return false;
+            return at >= new DateTimeOffset(DateTime.SpecifyKind(restoredAt, DateTimeKind.Local));
+        }
+
+        // A payload that is not JSON can never be applied either, and would otherwise be retried
+        // every tick (and hold the product's other requests) for ever: reject it with the reason.
+        private static JObject PriceChangePayload(PosStockRequest r)
+        {
+            try
+            {
+                return Payload(r);
+            }
+            catch (PosRequestApplyException ex) when (!ex.Rejected && !ex.Deferred)
+            {
+                throw new PosRequestApplyException(ex.Message, deferred: false, rejected: true);
+            }
+        }
+
+        // A payload number that is not an integer, or does not fit 64 bits, can never be applied:
+        // reject it with the reason.
+        private static long? PayloadInteger(PosStockRequest r, JObject o, string name)
+        {
+            try
+            {
+                return Long(o, name);
+            }
+            catch (FormatException ex)
+            {
+                throw Rejected(r, ex.Message);
+            }
         }
 
         // True once this register applied the code's NEW_PRODUCT (applied_requests).
@@ -692,7 +946,19 @@ namespace Kasir.CloudSync.Pull
         {
             var t = o[name];
             if (t == null || t.Type == JTokenType.Null) return null;
-            if (t.Type == JTokenType.Integer) return t.Value<long>();
+            if (t.Type == JTokenType.Integer)
+            {
+                try
+                {
+                    return t.Value<long>();
+                }
+                catch (Exception ex) when (ex is OverflowException || ex is InvalidCastException)
+                {
+                    // Json.NET reads an integer above Int64.MaxValue as a BigInteger, which Value<long>()
+                    // refuses with an InvalidCastException; it would otherwise retry for ever.
+                    throw new FormatException("payload." + name + " is too large (more than 64 bits)");
+                }
+            }
             if (long.TryParse(t.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) return v;
             throw new FormatException("payload." + name + " must be an integer (x100)");
         }

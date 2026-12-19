@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS pos_stock_requests (
   request_kind    TEXT NOT NULL
                   CHECK (request_kind IN (
                     'OPNAME','PURCHASE','RETURN_OUT',
-                    'PRODUCT_STATUS','NEW_PRODUCT','BARCODE_LINK','PRODUCT_PACK',
+                    'PRODUCT_STATUS','NEW_PRODUCT','BARCODE_LINK','PRODUCT_PACK','PRICE_CHANGE',
                     'VENDOR_BILL'
                   )),
   idempotency_key TEXT NOT NULL,
@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS pos_stock_requests (
   failed_at       TIMESTAMPTZ,
   failed_reason   TEXT,
   failed_by_register TEXT,
+  -- dashboard 0095: what the hub did with an applied PRICE_CHANGE that wrote no price
+  applied_outcome TEXT CHECK (applied_outcome IN ('superseded', 'same_price')),
   UNIQUE (request_kind, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS idx_psr_pending

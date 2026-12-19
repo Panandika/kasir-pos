@@ -66,6 +66,8 @@ namespace Kasir.CloudSync.Tests.Pull
                     "..", "..", "..", "Pull", "pos_stock_requests.fixture.sql");
                 await ExecAsync(pg, $"SET search_path TO {_schema}; " + File.ReadAllText(fixture) + " RESET search_path;");
             }
+            // The catch-up query joins the website's products for the price it holds now; only the two columns it reads.
+            await ExecAsync(pg, $"CREATE TABLE {_schema}.products (product_code TEXT PRIMARY KEY, price BIGINT NOT NULL DEFAULT 0);");
             TestContext.Progress.WriteLine("pos_stock_requests shape: " + (_clonedFromPublic ? "public (dashboard migration)" : "fixture"));
 
             _db = TestDb.Create();
@@ -231,7 +233,7 @@ namespace Kasir.CloudSync.Tests.Pull
             var source = new PostgresPosRequestSource(_conn);
 
             (await source.MarkAppliedAsync(Guid.Parse("00000000-0000-0000-0000-000000000001"), "01",
-                DateTimeOffset.UtcNow, CancellationToken.None)).Should().BeFalse();
+                DateTimeOffset.UtcNow, null, CancellationToken.None)).Should().BeFalse();
             (await Pg("SELECT applied_by_register FROM pos_stock_requests")).Should().Be("KLR-03");
         }
 
@@ -259,6 +261,221 @@ namespace Kasir.CloudSync.Tests.Pull
             (await new PostgresPosRequestSource(_conn).FetchPendingAsync(200, CancellationToken.None)).Should().BeEmpty();
             (await pull.TickAsync(CancellationToken.None)).Should().Be(0);
             pull.LastResult.Fetched.Should().Be(0);
+        }
+
+        // PRICE_CHANGE (dashboard 0095): the price, the price_history row and the applied mark
+        // all come out of one real round trip, with the change time taken from happened_at.
+        [Test]
+        public async Task PriceChangeRequest_SetsThePrice_WritesHistory_AndIsMarkedApplied()
+        {
+            await Pg(@"INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, happened_at)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220233015000000', 'P001',
+                               '{""price_level"":0,""new_price"":650000,""old_price"":500000}', '2026-12-20 23:30:15+00')");
+
+            var pull = Pull();
+            (await pull.TickAsync(CancellationToken.None)).Should().Be(1);
+
+            SqlHelper.ExecuteScalar<long>(_db, "SELECT price FROM products WHERE product_code = 'P001'").Should().Be(650000);
+            SqlHelper.ExecuteScalar<string>(_db, "SELECT changed_at FROM products WHERE product_code = 'P001'")
+                .Should().Be("2026-12-21 07:30:15", "the change time is the request's (website) time in store time");
+            SqlHelper.ExecuteScalar<string>(_db, "SELECT old_value || '>' || value || ' ' || doc_date FROM price_history WHERE product_code = 'P001'")
+                .Should().Be("500000>650000 2026-12-21");
+            (await Pg("SELECT applied_at IS NOT NULL FROM pos_stock_requests WHERE request_kind = 'PRICE_CHANGE'")).Should().Be(true);
+            (await Pg("SELECT applied_by_register FROM pos_stock_requests WHERE request_kind = 'PRICE_CHANGE'")).Should().Be("01");
+
+            (await pull.TickAsync(CancellationToken.None)).Should().Be(0);
+            SqlHelper.ExecuteScalar<long>(_db, "SELECT COUNT(*) FROM price_history").Should().Be(1);
+        }
+
+        [Test]
+        public async Task PriceChangeRequest_ForAPriceLevelTheTillDoesNotSell_IsMarkedFailedWithReason()
+        {
+            await Pg(@"INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, happened_at)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220233015000000', 'P001',
+                               '{""price_level"":1,""new_price"":650000}', '2026-12-20 23:30:15+00')");
+
+            var pull = Pull();
+            (await pull.TickAsync(CancellationToken.None)).Should().Be(0);
+            pull.LastResult.Rejected.Should().HaveCount(1);
+
+            ((string)await Pg("SELECT failed_reason FROM pos_stock_requests WHERE request_kind = 'PRICE_CHANGE'"))
+                .Should().EndWith("price level 1 is not supported");
+            (await Pg("SELECT failed_by_register FROM pos_stock_requests WHERE request_kind = 'PRICE_CHANGE'")).Should().Be("01");
+            SqlHelper.ExecuteScalar<long>(_db, "SELECT price FROM products WHERE product_code = 'P001'").Should().Be(500000);
+            (await new PostgresPosRequestSource(_conn).FetchPendingAsync(200, CancellationToken.None)).Should().BeEmpty();
+        }
+
+        // Kinds this build does not know (a newer dashboard) sort after the kinds it applies, so a pile of
+        // them cannot fill the batch and starve the requests that can be applied.
+        [Test]
+        public async Task UnknownKinds_SortAfterKnownOnes_SoTheyCannotFillTheBatch()
+        {
+            await Pg(@"ALTER TABLE pos_stock_requests DROP CONSTRAINT IF EXISTS pos_stock_requests_request_kind_check;
+                       INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, created_at)
+                       VALUES ('FUTURE_KIND', 'FUTURE_KIND:1', 'P001', '2026-01-01 00:00:00+00'),
+                              ('FUTURE_KIND', 'FUTURE_KIND:2', 'P001', '2026-01-02 00:00:00+00'),
+                              ('FUTURE_KIND', 'FUTURE_KIND:3', 'P001', '2026-01-03 00:00:00+00');
+                       INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, qty, unit_cost, vendor_code, doc_no, created_at)
+                       VALUES ('PURCHASE', 'PURCHASE:late', 'P001', 100, 500000, 'V001', 'RCV-LATE', '2026-06-01 00:00:00+00');");
+            var source = new PostgresPosRequestSource(_conn);
+
+            var batch = await source.FetchPendingAsync(2, CancellationToken.None);
+
+            batch.Select(r => r.RequestKind).Should().Equal("PURCHASE", "FUTURE_KIND");
+
+            var pull = new PullService(_db, source, NullLogger<PullService>.Instance, 2);
+            (await pull.TickAsync(CancellationToken.None)).Should().Be(1, "the receipt is applied although three older unknown requests are pending");
+            pull.LastResult.UnknownKind.Should().HaveCount(1);
+            (await Pg("SELECT count(*) FROM pos_stock_requests WHERE request_kind = 'FUTURE_KIND' AND applied_at IS NULL AND failed_at IS NULL")).Should().Be(3L);
+        }
+
+        // dashboard 0095: an applied PRICE_CHANGE that wrote no price says why; every other mark leaves the column alone.
+        [Test]
+        public async Task MarkApplied_StoresTheOutcomeOnlyWhenTheTillGivesOne()
+        {
+            await Pg(@"INSERT INTO pos_stock_requests (id, request_kind, idempotency_key, product_code, payload)
+                       VALUES ('00000000-0000-0000-0000-0000000000a1', 'PRICE_CHANGE', 'PRICE_CHANGE:P001:20260101000000000000', 'P001', '{}'),
+                              ('00000000-0000-0000-0000-0000000000a2', 'PRICE_CHANGE', 'PRICE_CHANGE:P001:20260101000001000000', 'P001', '{}'),
+                              ('00000000-0000-0000-0000-0000000000a3', 'PRICE_CHANGE', 'PRICE_CHANGE:P001:20260101000002000000', 'P001', '{}')");
+            var source = new PostgresPosRequestSource(_conn);
+
+            (await source.MarkAppliedAsync(Guid.Parse("00000000-0000-0000-0000-0000000000a1"), "01", DateTimeOffset.UtcNow, "superseded", CancellationToken.None)).Should().BeTrue();
+            (await source.MarkAppliedAsync(Guid.Parse("00000000-0000-0000-0000-0000000000a2"), "01", DateTimeOffset.UtcNow, "same_price", CancellationToken.None)).Should().BeTrue();
+            (await source.MarkAppliedAsync(Guid.Parse("00000000-0000-0000-0000-0000000000a3"), "01", DateTimeOffset.UtcNow, null, CancellationToken.None)).Should().BeTrue();
+
+            (await Pg("SELECT applied_outcome FROM pos_stock_requests WHERE id = '00000000-0000-0000-0000-0000000000a1'")).Should().Be("superseded");
+            (await Pg("SELECT applied_outcome FROM pos_stock_requests WHERE id = '00000000-0000-0000-0000-0000000000a2'")).Should().Be("same_price");
+            (await Pg("SELECT applied_outcome IS NULL FROM pos_stock_requests WHERE id = '00000000-0000-0000-0000-0000000000a3'")).Should().Be(true);
+            (await Pg("SELECT count(*) FROM pos_stock_requests WHERE applied_by_register = '01'")).Should().Be(3L);
+        }
+
+        private const string PriceRows = @"INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, happened_at, applied_at, applied_by_register)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220100000000000', 'P001', '{""price_level"":0,""new_price"":550000,""old_price"":500000}', '2026-12-20 10:00:00+00', '2026-12-20 10:05:00+00', '01'),
+                              ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220110000000000', 'P001', '{""price_level"":0,""new_price"":570000,""old_price"":550000}', '2026-12-20 11:00:00+00', '2026-12-20 11:05:00+00', '01'),
+                              ('PRICE_CHANGE', 'PRICE_CHANGE:P002:20261220100000000000', 'P002', '{""price_level"":0,""new_price"":650000,""old_price"":500000}', '2026-12-20 10:00:00+00', '2026-12-20 10:05:00+00', '01');
+                       INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, happened_at, failed_at, failed_reason, failed_by_register)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220120000000000', 'P001', '{}', '2026-12-20 12:00:00+00', '2026-12-20 12:05:00+00', 'x', '01');
+                       -- refused first, stamped applied later by hand: never a price to bring back
+                       INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, happened_at, failed_at, failed_reason, failed_by_register, applied_at, applied_by_register)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P002:20261220120000000000', 'P002', '{""price_level"":0,""new_price"":999900,""old_price"":650000}', '2026-12-20 12:00:00+00', '2026-12-20 12:05:00+00', 'x', '01', '2026-12-20 12:10:00+00', '01');";
+
+        // A till restored from an older snapshot: the website's newest APPLIED price change of each product
+        // (never a failed one, never an older one), kept while the website still holds that price.
+        [Test]
+        public async Task LatestAppliedPriceChanges_AreTheNewestOnesTheWebsiteStillHolds()
+        {
+            await Pg(PriceRows + @"INSERT INTO products (product_code, price) VALUES ('P001', 570000), ('P002', 650000)");
+            var source = new PostgresPosRequestSource(_conn);
+
+            var latest = await source.FetchLatestAppliedPriceChangesAsync(null, CancellationToken.None);
+
+            latest.Select(i => i.Request.IdempotencyKey).Should().BeEquivalentTo(
+                "PRICE_CHANGE:P001:20261220110000000000", "PRICE_CHANGE:P002:20261220100000000000");
+            latest.Select(i => i.WebsitePrice).Should().BeEquivalentTo(new long[] { 570000, 650000 });
+        }
+
+        [Test]
+        public async Task LatestAppliedPriceChanges_LeaveOutAPriceTheWebsiteHasMovedOnFromAndAProductItDoesNotHave()
+        {
+            // P001's website price is now 600000 (a newer change is pending), P002 is not a website product at all.
+            await Pg(PriceRows + @"INSERT INTO products (product_code, price) VALUES ('P001', 600000)");
+            var source = new PostgresPosRequestSource(_conn);
+
+            (await source.FetchLatestAppliedPriceChangesAsync(null, CancellationToken.None)).Should().BeEmpty();
+        }
+
+        [Test]
+        public async Task LatestAppliedPriceChanges_AreLimitedByProductCodesAndNotByAge()
+        {
+            // P002's change was applied in 2020: there is no age bound, so it still comes back.
+            await Pg(PriceRows + @"UPDATE pos_stock_requests SET applied_at = '2020-01-01 00:00:00+00'
+                                     WHERE idempotency_key = 'PRICE_CHANGE:P002:20261220100000000000';
+                                   INSERT INTO products (product_code, price) VALUES ('P001', 570000), ('P002', 650000)");
+            var source = new PostgresPosRequestSource(_conn);
+
+            (await source.FetchLatestAppliedPriceChangesAsync(null, CancellationToken.None))
+                .Select(i => i.Request.ProductCode).Should().BeEquivalentTo("P001", "P002");
+
+            var codes = await source.FetchLatestAppliedPriceChangesAsync(new[] { "P002" }, CancellationToken.None);
+            codes.Select(i => i.Request.ProductCode).Should().Equal("P002");
+
+            (await source.FetchLatestAppliedPriceChangesAsync(new string[0], CancellationToken.None)).Should().BeEmpty();
+        }
+
+        // A newer change still waiting means the website's price is not settled: if it is refused, the price goes
+        // back to the applied one, so the product is returned (flagged) even though its price differs.
+        [Test]
+        public async Task LatestAppliedPriceChanges_KeepAProductWhoseNewerChangeIsStillWaiting()
+        {
+            await Pg(PriceRows + @"INSERT INTO products (product_code, price) VALUES ('P001', 600000), ('P002', 650000);
+                       INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, happened_at)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220130000000000', 'P001', '{""price_level"":0,""new_price"":600000,""old_price"":570000}', '2026-12-20 13:00:00+00')");
+            var source = new PostgresPosRequestSource(_conn);
+
+            var latest = await source.FetchLatestAppliedPriceChangesAsync(null, CancellationToken.None);
+
+            latest.Select(i => i.Request.ProductCode + ":" + i.Request.IdempotencyKey.Substring(i.Request.IdempotencyKey.LastIndexOf(':') + 1)
+                              + ":" + i.WebsitePrice + ":" + i.HasPendingChange).Should().BeEquivalentTo(
+                "P001:20261220110000000000:600000:True", "P002:20261220100000000000:650000:False");
+        }
+
+        [Test]
+        public async Task LatestAppliedPriceChanges_DoNotKeepAProductForAChangeThatIsRefusedOrIsForAnotherRegister()
+        {
+            await Pg(PriceRows + @"INSERT INTO products (product_code, price) VALUES ('P001', 600000), ('P002', 650000);
+                       INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, target_register)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:20261220130000000000', 'P001', '{}', '03')");
+            var source = new PostgresPosRequestSource(_conn);
+
+            // P001's website price 600000 is not its applied change's; its newer change is for another register and
+            // the failed one in PriceRows is not waiting: nothing to wait for, nothing returned for it.
+            (await source.FetchLatestAppliedPriceChangesAsync(null, CancellationToken.None))
+                .Select(i => i.Request.ProductCode).Should().Equal("P002");
+        }
+
+        [Test]
+        public async Task LatestAppliedPriceChanges_ToleratesAPayloadWithoutAPriceOrAnOddOne()
+        {
+            await Pg(@"INSERT INTO pos_stock_requests (request_kind, idempotency_key, product_code, payload, applied_at, applied_by_register)
+                       VALUES ('PRICE_CHANGE', 'PRICE_CHANGE:P001:1', 'P001', '{}', now(), '01'),
+                              ('PRICE_CHANGE', 'PRICE_CHANGE:P002:1', 'P002', '{""new_price"":""abc""}', now(), '01');
+                       INSERT INTO products (product_code, price) VALUES ('P001', 1), ('P002', 2)");
+
+            (await new PostgresPosRequestSource(_conn).FetchLatestAppliedPriceChangesAsync(null, CancellationToken.None))
+                .Should().BeEmpty("a price that is not a number never reaches the cast and never matches");
+        }
+
+        [Test]
+        public async Task ARestoredTill_IsBroughtToTheWebsitePriceOnce_ThroughTheRealQuery()
+        {
+            await Pg(PriceRows + @"INSERT INTO products (product_code, price) VALUES ('P001', 570000), ('P002', 650000)");
+            var cfg = new ConfigRepository(_db);
+            cfg.Set(PullService.PriceCatchUpPendingKey, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
+            SqlHelper.ExecuteNonQuery(_db, "UPDATE products SET changed_at = '2020-01-01T00:00:00.000Z'");
+            var pull = new PullService(_db, new PostgresPosRequestSource(_conn), NullLogger<PullService>.Instance);
+
+            (await pull.TickAsync(CancellationToken.None)).Should().Be(0);
+
+            pull.LastResult.PriceCatchUp.Should().HaveCount(2);
+            SqlHelper.ExecuteScalar<long>(_db, "SELECT price FROM products WHERE product_code = 'P001'").Should().Be(570000);
+            SqlHelper.ExecuteScalar<long>(_db, "SELECT price FROM products WHERE product_code = 'P002'").Should().Be(650000);
+            (await Pg("SELECT count(*) FROM pos_stock_requests WHERE applied_at IS NOT NULL AND failed_at IS NULL AND applied_by_register = '01'")).Should().Be(3L, "nothing is marked again");
+            cfg.Get(PullService.PriceCatchUpPendingKey).Should().BeEmpty();
+        }
+
+        // A request the website already marked failed (the till refused it) is never stamped applied afterwards,
+        // whatever order the two marks arrive in: the website's price was put back for it.
+        [Test]
+        public async Task MarkApplied_DoesNotStampARowThatWasMarkedFailed()
+        {
+            await Pg(@"INSERT INTO pos_stock_requests (id, request_kind, idempotency_key, product_code, payload, failed_at, failed_reason)
+                       VALUES ('00000000-0000-0000-0000-0000000000b1', 'PRICE_CHANGE', 'PRICE_CHANGE:P001:20260101000000000000', 'P001', '{}', now(), 'x')");
+            var source = new PostgresPosRequestSource(_conn);
+
+            (await source.MarkAppliedAsync(Guid.Parse("00000000-0000-0000-0000-0000000000b1"), "01", DateTimeOffset.UtcNow, null, CancellationToken.None)).Should().BeFalse();
+            (await source.MarkAppliedAsync(Guid.Parse("00000000-0000-0000-0000-0000000000b1"), "01", DateTimeOffset.UtcNow, "same_price", CancellationToken.None)).Should().BeFalse();
+
+            (await Pg("SELECT applied_at IS NULL FROM pos_stock_requests WHERE id = '00000000-0000-0000-0000-0000000000b1'")).Should().Be(true);
         }
 
         [Test]
