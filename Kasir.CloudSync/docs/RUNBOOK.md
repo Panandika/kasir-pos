@@ -263,13 +263,9 @@ because it can no longer tell "off on purpose" from "dead").
   second of slack for the thread that waits, so 3.5 seconds at the very worst and
   well under a second with a working link. Any other wait the closing window adds
   (a print drain, say) must run beside it, not after it.
-  **Merging step 2 (the print drain):** in BOTH places that close the till, the
-  `ShutdownRequested` handler (`App.axaml.cs`) and `ShellWindow.OnClosed`, (1) start the
-  print drain and `CloudUploadService.ReportCleanClose()` together, each on its own
-  task; (2) wait for the two with ONE `Task.WaitAll(new[] { print, close }, 3500 ms)` on
-  the UI thread, not one after the other; (3) call `RequestStop()` only after that
-  wait, never before it. Exit then stays at about 3.5 seconds at the very worst, not
-  3.5 plus the length of the print drain.
+  The print drain does: both places that close the till (the `ShutdownRequested` handler in
+  `App.axaml.cs` and `ShellWindow.OnClosed`) call `ExitWait.Run()`, which runs the print drain
+  and the closing signal together under one 3.5 second bound; `RequestStop()` comes after it.
 - **Never in the way.** Own loop, own SQLite connection per beat (read-only, a
   2 second lock wait, no durability setting: it only reads), own Postgres connection
   with 8 second limits; a beat that fails or hangs is cut and the next one comes a

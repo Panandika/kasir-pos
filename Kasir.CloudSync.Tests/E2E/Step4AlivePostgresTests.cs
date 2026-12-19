@@ -322,7 +322,7 @@ namespace Kasir.CloudSync.Tests.E2E
                 var config = new ConfigRepository(till);
                 config.Set("register_id", "KLR-01");
                 config.Set(Kasir.Sync.SyncConfig.CloudUploadEnabledKey, "true");
-                new ProductRepository(till).Insert(new Product
+                new ProductRepository(till).InsertFromSystem(new Product
                 {
                     ProductCode = "P001", Name = "LAMPU 10W", Price = 2500000, CostPrice = 1800000,
                     Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
@@ -377,7 +377,7 @@ namespace Kasir.CloudSync.Tests.E2E
                 var config = new ConfigRepository(Till);
                 config.Set("register_id", "01");
                 config.Set(Kasir.Sync.SyncConfig.CloudUploadEnabledKey, "true");
-                new ProductRepository(Till).Insert(new Product
+                new ProductRepository(Till).InsertFromSystem(new Product
                 {
                     ProductCode = "P001", Name = "LAMPU 10W", Price = 2500000, CostPrice = 1800000,
                     Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

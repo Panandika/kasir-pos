@@ -48,7 +48,7 @@ namespace Kasir.CloudSync.Tests.Health
             _queue = new SyncQueueRepository(_till);
             _config.Set("register_id", "01");
             _config.Set(Kasir.Sync.SyncConfig.CloudUploadEnabledKey, "true");
-            new ProductRepository(_till).Insert(new Product
+            new ProductRepository(_till).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "LAMPU 10W", Price = 2500000, CostPrice = 1800000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
