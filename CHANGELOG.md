@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.14.0](https://github.com/Panandika/kasir-pos/compare/v2.13.0...v2.14.0) (2026-12-19)
+
+
+### Features
+
+* **pos:** step 2 receipt and printer ([#120](https://github.com/Panandika/kasir-pos/issues/120)) ([da7f174](https://github.com/Panandika/kasir-pos/commit/da7f174c78c4a1a9efd496bb0302999d21245bed))
+* **pos:** webcam barcode scan fallback (F7) ([#116](https://github.com/Panandika/kasir-pos/issues/116)) ([1d87581](https://github.com/Panandika/kasir-pos/commit/1d875811f15ccfe4b4034688f42bff68839f15e6))
+* **sync:** step 0 safety before the cloud uploader is switched on ([#118](https://github.com/Panandika/kasir-pos/issues/118)) ([e124fec](https://github.com/Panandika/kasir-pos/commit/e124fec8abc4c48c3d21f1c5cecacf7b49acd571))
+* **sync:** step 1 upload core, sales with lines to the cloud (off by default) ([#119](https://github.com/Panandika/kasir-pos/issues/119)) ([c3501b6](https://github.com/Panandika/kasir-pos/commit/c3501b6d9cd69dfc6bdeeb0ab48048c52e9832da))
+* **sync:** step 4 alive signal from the till, plus one-window guard ([#121](https://github.com/Panandika/kasir-pos/issues/121)) ([995f858](https://github.com/Panandika/kasir-pos/commit/995f8588fd526db563636700f17787517d047ce3))
+* **sync:** till applies price changes sent from the website ([#122](https://github.com/Panandika/kasir-pos/issues/122)) ([dae6b1d](https://github.com/Panandika/kasir-pos/commit/dae6b1dfc0f9959d05c9efc9ce6376b8ff007920))
+
+
+### Bug Fixes
+
+* **pos:** camera scan fixes found testing with a real webcam ([#117](https://github.com/Panandika/kasir-pos/issues/117)) ([347a632](https://github.com/Panandika/kasir-pos/commit/347a632b977180d2df11e2c9cde374720d3c65be))
+* **stock:** code 44 AQUA GALON is a tracked stock item ([#114](https://github.com/Panandika/kasir-pos/issues/114)) ([65b3f54](https://github.com/Panandika/kasir-pos/commit/65b3f54f0d686b656037e839decfa91a17a5ef6e))
+
 ## [2.13.0](https://github.com/Panandika/kasir-pos/compare/v2.12.0...v2.13.0) (2026-10-10)
 
 
