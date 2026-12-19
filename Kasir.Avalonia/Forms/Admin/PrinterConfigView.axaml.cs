@@ -5,6 +5,7 @@ using Avalonia.Input;
 using Kasir.Data;
 using Kasir.Data.Repositories;
 using Kasir.Hardware;
+using Kasir.Utils;
 using Kasir.Avalonia.Forms.Shared;
 using Kasir.Avalonia.Navigation;
 using Kasir.Avalonia.Utils;
@@ -14,6 +15,10 @@ namespace Kasir.Avalonia.Forms.Admin;
 public partial class PrinterConfigView : UserControl
 {
     private readonly ConfigRepository _configRepo;
+
+    // True from the moment a test is started until its message has been closed, so a second
+    // click cannot start another job or stack another message on the first.
+    private bool _testBusy;
 
     private record KindOption(string Label, string Value);
 
@@ -39,15 +44,19 @@ public partial class PrinterConfigView : UserControl
         BtnTestPrint.Click += async (_, _) => await OnTestPrint();
         BtnTestDrawer.Click += async (_, _) => await OnTestDrawer();
         BtnSave.Click += async (_, _) => await OnSave();
+        BtnPrinterTest.Click += (_, _) => OpenPrinterTest();
 
-        FooterStatus.RegisterDefault(StatusLabel, "Printer Config — Test Print, Test Drawer, Simpan — Esc=Keluar");
+        FooterStatus.RegisterDefault(StatusLabel, "Printer Config — Test Print, Test Drawer, Simpan, F4=Uji Printer — Esc=Keluar");
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
         if (KeyboardRouter.IsEscape(e)) { e.Handled = true; NavigationService.GoBack(); }
+        else if (KeyboardRouter.IsF4(e)) { e.Handled = true; OpenPrinterTest(); }
     }
+
+    private static void OpenPrinterTest() => NavigationService.Navigate(new PrinterTestView());
 
     private void LoadSavedConfig()
     {
@@ -121,40 +130,97 @@ public partial class PrinterConfigView : UserControl
 
     private string CurrentName() => (CmbName.Text ?? "").Trim();
 
+    // Both tests and the save below keep the screen alive whatever the printer or the
+    // database does: a failure becomes a message, never an exception out of the handler.
     private async Task OnTestPrint()
     {
-        string name = CurrentName();
-        if (string.IsNullOrEmpty(name))
+        if (_testBusy) return;
+        _testBusy = true;
+        try
         {
-            await MsgBox.Show(NavigationService.Owner, "Pilih printer / port dulu.");
-            return;
+            string name = CurrentName();
+            if (string.IsNullOrEmpty(name))
+            {
+                await MsgBox.Show(NavigationService.Owner, "Pilih printer / port dulu.");
+                return;
+            }
+            // The printer picked on this screen (not yet saved) with the saved receipt tuning.
+            var settings = PrinterSettings.Load(_configRepo);
+            settings.Kind = SelectedKind();
+            settings.Name = name;
+            settings.Baud = SelectedBaud();
+            byte[] data = PrinterTestPage.Build(settings, _configRepo.Get("store_name") ?? "TEST STORE", System.DateTime.Now);
+            var printer = new ReceiptPrinter(RawPrinterFactory.Create(settings));
+            var job = new PrintJob("Tes", () => printer.PrintWithOutcome(data),
+                PrintTiming.JobBound(data.Length, settings.Baud), showInFooter: false, target: settings.Name);
+            PrintOutcome outcome = await PrintQueue.Current.Enqueue(job);
+            await MsgBox.Show(NavigationService.Owner, outcome.Message
+                + (string.IsNullOrEmpty(outcome.Detail) ? "" : "\n" + outcome.Detail));
         }
-        var raw = RawPrinterFactory.Create(SelectedKind(), name, SelectedBaud());
-        var printer = new ReceiptPrinter(raw);
-        bool ok = printer.PrintTestReceipt(_configRepo.Get("store_name") ?? "TEST STORE");
-        await MsgBox.Show(NavigationService.Owner, ok ? "Test print dikirim!" : "Print gagal.\n" + (printer.LastError ?? "(tidak ada detail error)"));
+        catch (System.Exception ex)
+        {
+            CrashLog.Write("PrinterConfig.TestPrint", ex);
+            await MsgBox.Show(NavigationService.Owner, "Gagal: " + ex.Message);
+        }
+        finally
+        {
+            _testBusy = false;
+        }
     }
 
     private async Task OnTestDrawer()
     {
-        string name = CurrentName();
-        if (string.IsNullOrEmpty(name))
+        if (_testBusy) return;
+        _testBusy = true;
+        try
         {
-            await MsgBox.Show(NavigationService.Owner, "Pilih printer / port dulu.");
-            return;
+            string name = CurrentName();
+            if (string.IsNullOrEmpty(name))
+            {
+                await MsgBox.Show(NavigationService.Owner, "Pilih printer / port dulu.");
+                return;
+            }
+            var drawerSettings = PrinterSettings.Load(_configRepo);
+            drawerSettings.Kind = SelectedKind();
+            drawerSettings.Name = name;
+            drawerSettings.Baud = SelectedBaud();
+            var drawer = new CashDrawer(RawPrinterFactory.Create(drawerSettings));
+            var job = new PrintJob("Laci", drawer.OpenWithOutcome,
+                PrintTiming.JobBound(EscPosCommands.KickDrawerPin0.Length, drawerSettings.Baud), showInFooter: false,
+                target: drawerSettings.Name);
+            PrintOutcome outcome = await PrintQueue.Current.Enqueue(job);
+            await MsgBox.Show(NavigationService.Owner, outcome.DataSent
+                ? "Perintah laci dikirim!"
+                : (outcome.IsOutcomeUnknown ? "Laci mungkin gagal: " : "Laci gagal: ") + PrintOutcome.FailureReason(outcome.Failure)
+                    + (string.IsNullOrEmpty(outcome.Detail) ? "" : "\n" + outcome.Detail));
         }
-        var raw = RawPrinterFactory.Create(SelectedKind(), name, SelectedBaud());
-        var drawer = new CashDrawer(raw);
-        bool ok = drawer.Open();
-        await MsgBox.Show(NavigationService.Owner, ok ? "Perintah laci dikirim!" : "Laci gagal.\n" + (raw.LastError ?? "(tidak ada detail error)"));
+        catch (System.Exception ex)
+        {
+            CrashLog.Write("PrinterConfig.TestDrawer", ex);
+            await MsgBox.Show(NavigationService.Owner, "Gagal: " + ex.Message);
+        }
+        finally
+        {
+            _testBusy = false;
+        }
     }
 
     private async Task OnSave()
     {
-        _configRepo.Set("printer_kind", SelectedKind());
-        _configRepo.Set("printer_name", CurrentName());
-        _configRepo.Set("printer_baud", SelectedBaud().ToString());
-        await MsgBox.Show(NavigationService.Owner, "Konfigurasi printer tersimpan.");
+        try
+        {
+            _configRepo.Set("printer_kind", SelectedKind());
+            _configRepo.Set("printer_name", CurrentName());
+            _configRepo.Set("printer_baud", SelectedBaud().ToString());
+            // Another printer or port: what the last print said no longer applies to it.
+            LastPrintStatus.Current.Clear();
+            await MsgBox.Show(NavigationService.Owner, "Konfigurasi printer tersimpan.");
+        }
+        catch (System.Exception ex)
+        {
+            CrashLog.Write("PrinterConfig.Save", ex);
+            await MsgBox.Show(NavigationService.Owner, "Gagal menyimpan: " + ex.Message);
+        }
     }
 
     private void SetStatus(string t) => FooterStatus.Show(StatusLabel, t);

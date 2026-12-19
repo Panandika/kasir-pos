@@ -50,7 +50,7 @@ namespace Kasir.Tests.Data
         {
             var product = CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000);
             product.CostPrice = 1000;
-            product.Id = _repo.Insert(product);
+            product.Id = _repo.InsertFromSystem(product);
             var loaded = _repo.GetByCode("P001");
 
             _repo.UpdateCostPrice("P001", 1500); // e.g. a purchase while the form was open
@@ -68,7 +68,7 @@ namespace Kasir.Tests.Data
         {
             var product = CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000);
             product.CostPrice = 1000;
-            product.Id = _repo.Insert(product);
+            product.Id = _repo.InsertFromSystem(product);
             var loaded = _repo.GetByCode("P001");
 
             loaded.CostPrice = 2500;
@@ -81,14 +81,14 @@ namespace Kasir.Tests.Data
         public void Insert_ValidProduct_ReturnsId()
         {
             var product = CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000);
-            int id = _repo.Insert(product);
+            int id = _repo.InsertFromSystem(product);
             id.Should().BeGreaterThan(0);
         }
 
         [Test]
         public void GetByCode_ExistingProduct_ReturnsProduct()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
 
             var product = _repo.GetByCode("P001");
 
@@ -107,7 +107,7 @@ namespace Kasir.Tests.Data
         [Test]
         public void Update_ChangesPrice()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
             var product = _repo.GetByCode("P001");
 
             product.Price = 3500000;
@@ -120,7 +120,7 @@ namespace Kasir.Tests.Data
         [Test]
         public void Deactivate_SetsStatusToI()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
             var product = _repo.GetByCode("P001");
 
             _repo.Deactivate(product.Id, 1);
@@ -132,9 +132,9 @@ namespace Kasir.Tests.Data
         [Test]
         public void GetAll_ReturnsActiveProducts()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG", 3200000));
-            _repo.Insert(CreateTestProduct("P002", "SABUN CUCI", 1550000));
-            _repo.Insert(CreateTestProduct("P003", "GULA PASIR", 1800000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P002", "SABUN CUCI", 1550000));
+            _repo.InsertFromSystem(CreateTestProduct("P003", "GULA PASIR", 1800000));
 
             var products = _repo.GetAll(10, 0);
             products.Count.Should().Be(3);
@@ -143,8 +143,8 @@ namespace Kasir.Tests.Data
         [Test]
         public void GetAll_ExcludesInactiveProducts()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG", 3200000));
-            _repo.Insert(CreateTestProduct("P002", "SABUN CUCI", 1550000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P002", "SABUN CUCI", 1550000));
             var p2 = _repo.GetByCode("P002");
             _repo.Deactivate(p2.Id, 1);
 
@@ -155,9 +155,9 @@ namespace Kasir.Tests.Data
         [Test]
         public void SearchByText_ByName_ReturnsMatches()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
-            _repo.Insert(CreateTestProduct("P002", "SABUN CUCI 800G", 1550000));
-            _repo.Insert(CreateTestProduct("P003", "MINYAK TAWON FF", 2500000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P002", "SABUN CUCI 800G", 1550000));
+            _repo.InsertFromSystem(CreateTestProduct("P003", "MINYAK TAWON FF", 2500000));
 
             var results = _repo.SearchByText("MINYAK", 20);
 
@@ -167,8 +167,8 @@ namespace Kasir.Tests.Data
         [Test]
         public void SearchByText_ByCode_ReturnsExactMatch()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
-            _repo.Insert(CreateTestProduct("P002", "SABUN CUCI 800G", 1550000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P002", "SABUN CUCI 800G", 1550000));
 
             var results = _repo.SearchByText("P001", 20);
 
@@ -179,7 +179,7 @@ namespace Kasir.Tests.Data
         [Test]
         public void SearchByText_ShortQuery_ReturnsEmpty()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG 2L", 3200000));
 
             var results = _repo.SearchByText("M", 20);
 
@@ -196,10 +196,10 @@ namespace Kasir.Tests.Data
         [Test]
         public void Insert_DuplicateCode_Throws()
         {
-            _repo.Insert(CreateTestProduct("P001", "MINYAK GORENG", 3200000));
+            _repo.InsertFromSystem(CreateTestProduct("P001", "MINYAK GORENG", 3200000));
 
             System.Action act = () =>
-                _repo.Insert(CreateTestProduct("P001", "DUPLICATE", 1000000));
+                _repo.InsertFromSystem(CreateTestProduct("P001", "DUPLICATE", 1000000));
 
             act.Should().Throw<SqliteException>();
         }

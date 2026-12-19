@@ -14,9 +14,12 @@ namespace Kasir.Services
     public class ReceiptBuilder
     {
         public const string WidthConfigKey = "receipt_width";
-        public const int DefaultWidth = 32; // what prints correctly on the TM-U220 today
+        public const string FontConfigKey = "receipt_font";
+        public const int DefaultWidth = 40;
         public const int MinWidth = 32;
         public const int MaxWidth = 48;
+        public const ReceiptFont DefaultFont = ReceiptFont.Small;
+        private const string ReprintLabel = "CETAK ULANG";
 
         private const string ThankYou = "TERIMA KASIH ATAS KUNJUNGAN ANDA";
         private const int MaxCashierLength = 12;
@@ -33,23 +36,60 @@ namespace Kasir.Services
             return Math.Clamp(width, MinWidth, MaxWidth);
         }
 
+        // Config value -> font. Missing or unknown -> DefaultFont (small).
+        public static ReceiptFont ResolveFont(string configValue)
+        {
+            return string.Equals(configValue?.Trim(), "normal", StringComparison.OrdinalIgnoreCase)
+                ? ReceiptFont.Normal
+                : DefaultFont;
+        }
+
         // saleTime: the time of sale printed in the id block. Sale has no in-memory time
         // field (sales.changed_at is filled by SQLite on insert), so the caller supplies it.
         public byte[] BuildSaleReceipt(Sale sale, List<SaleItem> items, string storeName, string cashierAlias,
-            DateTime saleTime, int width = DefaultWidth, string storeAddress = null, string storeTagline = null)
+            DateTime saleTime, int width = DefaultWidth, string storeAddress = null, string storeTagline = null,
+            ReceiptFont font = DefaultFont)
+        {
+            return Build(sale, items, storeName, cashierAlias, saleTime, width, storeAddress, storeTagline, font, false);
+        }
+
+        // A reprint is rebuilt from the stored sale: the date is the sale's doc_date and the
+        // time the sale's stored creation time (never the current clock), plus a "CETAK ULANG"
+        // line in the header block. Nothing else differs from the receipt printed at the sale.
+        public byte[] BuildReprintReceipt(Sale sale, List<SaleItem> items, string storeName, string cashierAlias,
+            int width = DefaultWidth, string storeAddress = null, string storeTagline = null,
+            ReceiptFont font = DefaultFont)
+        {
+            return Build(sale, items, storeName, cashierAlias, OriginalSaleTime(sale), width, storeAddress,
+                storeTagline, font, true);
+        }
+
+        // The time the sale was made, from sales.changed_at ("yyyy-MM-dd HH:mm:ss", written
+        // when the row is created). Null when it is missing or unreadable.
+        public static DateTime? OriginalSaleTime(Sale sale)
+        {
+            return DateTime.TryParseExact(sale?.ChangedAt, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out DateTime time) ? time : (DateTime?)null;
+        }
+
+        private byte[] Build(Sale sale, List<SaleItem> items, string storeName, string cashierAlias,
+            DateTime? saleTime, int width, string storeAddress, string storeTagline, ReceiptFont font, bool isReprint)
         {
             int w = Math.Clamp(width, MinWidth, MaxWidth);
             items ??= new List<SaleItem>();
             var r = new List<byte[]>();
 
-            // Header
+            // Header. The font is selected once, right after the reset: ESC ! also clears bold,
+            // so it must not be sent again once the receipt has started.
             r.Add(EscPosCommands.Init);
+            if (font == ReceiptFont.Small) r.Add(EscPosCommands.SmallFont);
             r.Add(EscPosCommands.CenterAlign);
             r.Add(EscPosCommands.BoldOn);
             foreach (string line in Wrap(storeName, w)) r.Add(Line(line));
             r.Add(EscPosCommands.BoldOff);
             foreach (string line in Wrap(storeAddress, w)) r.Add(Line(line));
             foreach (string line in Wrap(storeTagline, w)) r.Add(Line(line));
+            if (isReprint) r.Add(Line(ReprintLabel));
             r.Add(EscPosCommands.LeftAlign);
 
             string doubleRule = new string('=', w);
@@ -90,7 +130,7 @@ namespace Kasir.Services
             r.Add(Line(Columns("TOTAL", Money(sale.TotalValue), w)));
             r.Add(EscPosCommands.BoldOff);
             if (sale.CashAmount > 0) r.Add(Line(Columns("TUNAI", Money(sale.CashAmount), w)));
-            if (sale.NonCash > 0) r.Add(Line(Columns("KARTU", Money(sale.NonCash), w)));
+            if (sale.NonCash > 0) r.Add(Line(Columns(NonCashLabel(sale), Money(sale.NonCash), w)));
             // Without this line a voucher-paid receipt did not add up to TOTAL (#19).
             if (sale.VoucherAmount > 0) r.Add(Line(Columns("VOUCHER", Money(sale.VoucherAmount), w)));
             if (sale.ChangeAmount > 0) r.Add(Line(Columns("KEMBALI", Money(sale.ChangeAmount), w)));
@@ -111,10 +151,10 @@ namespace Kasir.Services
             // Id block: one line when it fits, otherwise number/cashier + date/time.
             string journalNo = Clean(sale.JournalNo);
             string date = FormatReceiptDate(sale.DocDate, saleTime);
-            string time = saleTime.ToString("HH:mm", CultureInfo.InvariantCulture);
+            string time = saleTime?.ToString("HH:mm", CultureInfo.InvariantCulture) ?? "";
             string cashier = Truncate(Clean(string.IsNullOrEmpty(cashierAlias) ? sale.Cashier : cashierAlias),
                 MaxCashierLength);
-            string dateTimeCashier = (date + " " + time + " " + cashier).TrimEnd();
+            string dateTimeCashier = string.Join(" ", new[] { date, time, cashier }.Where(part => part.Length > 0));
             if (journalNo.Length + 1 + dateTimeCashier.Length <= w)
             {
                 r.Add(Line(Columns(journalNo, dateTimeCashier, w)));
@@ -139,12 +179,23 @@ namespace Kasir.Services
 
         private static string Money(long amountCents) => Formatting.FormatCurrencyShort(amountCents);
 
-        // Sale date from the stored doc_date (yyyy-MM-dd); falls back to the supplied time.
-        private static string FormatReceiptDate(string docDate, DateTime saleTime)
+        // QRIS when the sale was paid with a QRIS card-list entry (sales.card_type = 'Q',
+        // stamped by the payment screen); every other non-cash payment is a card.
+        private static string NonCashLabel(Sale sale)
+        {
+            return string.Equals(sale.CardType?.Trim(), "Q", StringComparison.OrdinalIgnoreCase) ? "QRIS" : "KARTU";
+        }
+
+        // Sale date from the stored doc_date (yyyy-MM-dd); falls back to the supplied time,
+        // and to an empty date when neither is known.
+        private static string FormatReceiptDate(string docDate, DateTime? saleTime)
         {
             DateTime d;
             if (!DateTime.TryParseExact(docDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d))
-                d = saleTime;
+            {
+                if (saleTime == null) return "";
+                d = saleTime.Value;
+            }
             return d.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture);
         }
 
@@ -164,13 +215,15 @@ namespace Kasir.Services
             return text.Length > max ? text.Substring(0, max) : text;
         }
 
-        // Control characters (newline, tab, ...) would break the line layout on paper.
+        // Control characters (newline, tab, ...) would break the line layout on paper, and
+        // characters the printer cannot print are reduced to the single '?' it will print,
+        // so every length measured afterwards is the length on paper.
         private static string Clean(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
             var sb = new StringBuilder(text.Length);
             foreach (char c in text) sb.Append(char.IsControl(c) ? ' ' : c);
-            return sb.ToString().Trim();
+            return EscPosCommands.ToPrintable(sb.ToString()).Trim();
         }
 
         // Greedy word wrap for centered header lines; a word longer than the width is cut.

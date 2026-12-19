@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -83,6 +84,8 @@ public partial class MainMenuView : UserControl, INavigationAware
         public Action Activate { get; init; } = () => { };
         public bool IsDanger { get; init; }
         public LucideIconKind? Icon { get; init; }
+        // Not drawn as a tile, but its hotkey still works (it shows why there is nothing to open).
+        public bool Hidden { get; init; }
     }
 
     private IReadOnlyList<TileSpec> MainTiles() => new[]
@@ -107,7 +110,7 @@ public partial class MainMenuView : UserControl, INavigationAware
             new TileSpec { Label = "Credit Card",      UnderlineIndex = 0, Hotkey = Key.C, Activate = () => NavigationService.Navigate(new CreditCardView(_userId)) },
             new TileSpec { Label = "Ganti Harga Jual", UnderlineIndex = 0, Hotkey = Key.G, Activate = () => NavigationService.Navigate(new PriceChangeView(_userId)) },
             new TileSpec { Label = "Stok Opname",      UnderlineIndex = 5, Hotkey = Key.O, Activate = () => NavigationService.Navigate(new OpnameView(_userId)) },
-            new TileSpec { Label = "Barang Masuk Cepat", UnderlineIndex = 7, Hotkey = Key.M, Activate = () => NavigationService.Navigate(new QuickProductView(_userId)) },
+            QuickIntakeTile(),
         },
         "Transaksi" => new[]
         {
@@ -154,6 +157,21 @@ public partial class MainMenuView : UserControl, INavigationAware
         },
         _ => Array.Empty<TileSpec>(),
     };
+
+    // The till does not create products while product creation is off (they are added on the
+    // website): no tile, and the hotkey says so instead of opening the form.
+    private TileSpec QuickIntakeTile()
+    {
+        bool allowed = ProductCreationPolicy.IsAllowed(_configRepo);
+        return new TileSpec
+        {
+            Label = "Barang Masuk Cepat", UnderlineIndex = 7, Hotkey = Key.M,
+            Hidden = !allowed,
+            Activate = allowed
+                ? () => NavigationService.Navigate(new QuickProductView(_userId))
+                : () => FooterStatus.Show(StatusLabel, ProductCreationPolicy.BlockedMessage)
+        };
+    }
 
     // ── Purchasing lock (WP-05) ───────────────────────────────────────────
 
@@ -211,8 +229,9 @@ public partial class MainMenuView : UserControl, INavigationAware
 
     private int _lastRowCount = 1;
 
-    private void RebuildTiles(IReadOnlyList<TileSpec> tiles)
+    private void RebuildTiles(IReadOnlyList<TileSpec> allTiles)
     {
+        var tiles = allTiles.Where(t => !t.Hidden).ToList();
         BentoGrid.Children.Clear();
         BentoGrid.RowDefinitions.Clear();
         BentoGrid.ColumnDefinitions.Clear();

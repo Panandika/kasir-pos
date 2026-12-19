@@ -36,7 +36,7 @@ namespace Kasir.Tests.Services
             var products = new ProductRepository(_db);
             foreach (var code in new[] { "P001", "GALON" })
             {
-                products.Insert(new Product
+                products.InsertFromSystem(new Product
                 {
                     ProductCode = code, Name = code, Price = 500000, CostPrice = 300000,
                     Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
@@ -153,6 +153,7 @@ namespace Kasir.Tests.Services
         [Test]
         public void QuickIntake_WritesX100()
         {
+            new ConfigRepository(_db).Set(ProductCreationPolicy.ConfigKey, "true");
             var result = new ProductService(_db, _clock).CreateQuickProduct("Lampu", "MY", 200000, 300000, 4, 1);
             var m = _movements.GetByJournal(result.JournalNo).Single();
             m.QtyIn.Should().Be(400);

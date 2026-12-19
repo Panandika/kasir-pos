@@ -63,7 +63,7 @@ namespace Kasir.Tests.Services
             accounts.Insert(new Account { AccountCode = "4910", AccountName = "Potongan Pembelian", AccountGroup = 4, NormalBalance = "K", IsDetail = 1 });
             accounts.Insert(new Account { AccountCode = "1410", AccountName = "PPN Masukan", AccountGroup = 1, NormalBalance = "D", IsDetail = 1 });
 
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "PRODUCT 1", Price = 500000, BuyingPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

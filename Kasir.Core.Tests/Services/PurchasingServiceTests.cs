@@ -36,7 +36,7 @@ namespace Kasir.Tests.Services
 
             // Seed a product
             var productRepo = new ProductRepository(_db);
-            productRepo.Insert(new Product
+            productRepo.InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "TEST PRODUCT", Price = 500000,
                 BuyingPrice = 300000, Status = "A", OpenPrice = "N",

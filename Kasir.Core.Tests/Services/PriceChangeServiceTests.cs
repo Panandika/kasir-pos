@@ -27,7 +27,7 @@ namespace Kasir.Tests.Services
             _db = TestDb.Create();
             _config = new ConfigRepository(_db);
             _service = new PriceChangeService(_db);
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "LAMPU 10W", Price = 2500000, CostPrice = 1800000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

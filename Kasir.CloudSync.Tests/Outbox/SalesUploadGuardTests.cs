@@ -62,7 +62,7 @@ namespace Kasir.CloudSync.Tests.Outbox
             _clock = new TestClock();
             _log = new ListLogger();
             new ConfigRepository(_db).Set("register_id", "01");
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "LAMPU 10W", Price = 2500000, CostPrice = 1800000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

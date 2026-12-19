@@ -50,7 +50,7 @@ namespace Kasir.CloudSync.Tests.Pull
 
         private void SeedProduct(string code)
         {
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = code, Name = code, Price = 500000, CostPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

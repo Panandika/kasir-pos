@@ -145,6 +145,36 @@ namespace Kasir.Tests.Utils
         }
 
         [Test]
+        public void WriteMessageTo_AppendsTheTextWithTimeAndSource()
+        {
+            string path = Path.Combine(_dir, "logs", "crash.log");
+
+            Assert.That(CrashLog.WriteMessageTo(path, "Print", "Struk KLR-01-0001: Failed - port sibuk", Stamp, 1024 * 1024), Is.True);
+            Assert.That(CrashLog.WriteMessageTo(path, "Print", "Struk KLR-01-0002: Failed", Stamp, 1024 * 1024), Is.True);
+
+            string text = File.ReadAllText(path);
+            Assert.That(text, Does.Contain("2026-10-07 14:03:11"));
+            Assert.That(text, Does.Contain("| Print ===="));
+            Assert.That(text, Does.Contain("Struk KLR-01-0001: Failed - port sibuk"));
+            Assert.That(text, Does.Contain("Struk KLR-01-0002: Failed"));
+        }
+
+        [Test]
+        public void WriteMessageTo_OverSizeCap_Rotates_AndBadPathDoesNotThrow()
+        {
+            string path = Path.Combine(_dir, "crash.log");
+            File.WriteAllText(path, new string('x', 2000));
+
+            Assert.That(CrashLog.WriteMessageTo(path, "Print", "after", Stamp, maxBytes: 1000), Is.True);
+            Assert.That(File.ReadAllText(path + ".old"), Is.EqualTo(new string('x', 2000)));
+
+            Assert.That(CrashLog.WriteMessageTo(null, "Print", "x", Stamp, 1000), Is.False);
+            string blocker = Path.Combine(_dir, "blocker");
+            File.WriteAllText(blocker, "file");
+            Assert.DoesNotThrow(() => CrashLog.WriteMessageTo(Path.Combine(blocker, "logs", "c.log"), "Print", "x", Stamp, 1000));
+        }
+
+        [Test]
         public void LogPath_IsLogsCrashLogNextToTheExe()
         {
             Assert.That(CrashLog.LogPath,

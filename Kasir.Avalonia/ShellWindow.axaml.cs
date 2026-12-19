@@ -14,6 +14,7 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Kasir.Data;
+using Kasir.Hardware;
 using Kasir.Help;
 using Kasir.Help.Auth;
 using Kasir.Utils;
@@ -177,6 +178,7 @@ public partial class ShellWindow : Window
         if (PrinterText is null || PrinterDot is null) return;
         var m = PrinterStatusModel.Current;
         PrinterText.Text = m.DisplayText;
+        ToolTip.SetTip(PrinterBadge, m.ToolTip);
         PrinterDot.IsVisible = m.ShowDot;
         if (m.ShowDot) PrinterDot.Fill = m.DotBrush;
     }
@@ -292,6 +294,10 @@ public partial class ShellWindow : Window
     {
         try { _shellCts.Cancel(); } catch { }
         CloudUploadService.RequestStop();
+        // A receipt still going to the printer gets a few seconds to finish; after that the
+        // program exits anyway, whatever the printer is doing.
+        try { PrintQueue.Current.WaitForIdle(TimeSpan.FromSeconds(3)); } catch { }
+        try { PrinterStatusModel.Current.Stop(); } catch { }
         base.OnClosed(e);
     }
 }

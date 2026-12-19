@@ -94,7 +94,7 @@ namespace Kasir.Tests.Services
 
         private void SeedProduct(string code, long costPrice = 0)
         {
-            new ProductRepository(_db).Insert(new Kasir.Models.Product
+            new ProductRepository(_db).InsertFromSystem(new Kasir.Models.Product
             {
                 ProductCode = code, Name = "TEST " + code, Price = 500000, CostPrice = costPrice,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

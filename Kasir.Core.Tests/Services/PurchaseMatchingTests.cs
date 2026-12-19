@@ -31,7 +31,7 @@ namespace Kasir.Tests.Services
             var productRepo = new ProductRepository(_db);
             foreach (var code in new[] { "P001", "P002", "P003" })
             {
-                productRepo.Insert(new Product
+                productRepo.InsertFromSystem(new Product
                 {
                     ProductCode = code, Name = "PRODUCT " + code, Price = 500000,
                     BuyingPrice = 300000, Status = "A", OpenPrice = "N",

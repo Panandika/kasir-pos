@@ -91,6 +91,8 @@ namespace Kasir.Services
         public QuickProductResult CreateQuickProduct(string name, string categoryCode, long cost, long price,
             int qty, int userId)
         {
+            if (_productRepo.CreateBlockedReason != null) throw new ProductCreationBlockedException();
+
             string cleanName = (name ?? "").Trim().ToUpperInvariant();
             if (cleanName.Length == 0) throw new ArgumentException("Nama barang harus diisi.", nameof(name));
             if (cleanName.Length > MaxNameLength)

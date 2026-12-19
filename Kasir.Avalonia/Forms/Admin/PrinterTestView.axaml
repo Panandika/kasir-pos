@@ -1,0 +1,93 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Kasir.Avalonia.Forms.Admin.PrinterTestView"
+             Background="{DynamicResource Bg0Brush}">
+  <DockPanel>
+    <Panel DockPanel.Dock="Bottom" Background="{DynamicResource Bg2Brush}" Height="28">
+      <TextBlock x:Name="StatusLabel"
+                 Foreground="{DynamicResource FgPrimaryBrush}"
+                 FontFamily="{DynamicResource JetBrainsMonoFont}"
+                 FontSize="12"
+                 VerticalAlignment="Center"
+                 Margin="8,0" />
+    </Panel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  Spacing="10"
+                  Margin="0,12"
+                  Width="620">
+        <TextBlock Text="UJI PRINTER"
+                   FontSize="20"
+                   FontWeight="Bold"
+                   Foreground="{DynamicResource FgPrimaryBrush}"
+                   HorizontalAlignment="Center"
+                   FontFamily="{DynamicResource JetBrainsMonoFont}" />
+
+        <TextBlock x:Name="LblCurrent"
+                   Foreground="{DynamicResource FgSecondaryBrush}"
+                   FontFamily="{DynamicResource JetBrainsMonoFont}"
+                   FontSize="13"
+                   TextWrapping="Wrap"
+                   HorizontalAlignment="Center" />
+
+        <Grid ColumnDefinitions="220,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8">
+          <TextBlock Grid.Row="0" Grid.Column="0" Text="Lebar struk (kolom):" VerticalAlignment="Center"
+                     Foreground="{DynamicResource FgPrimaryBrush}" FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <ComboBox Grid.Row="0" Grid.Column="1" x:Name="CmbWidth" Width="380" Height="34"
+                    Background="{DynamicResource Bg1Brush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                    FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+
+          <TextBlock Grid.Row="1" Grid.Column="0" Text="Huruf struk:" VerticalAlignment="Center"
+                     Foreground="{DynamicResource FgPrimaryBrush}" FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbFont" Width="380" Height="34"
+                    Background="{DynamicResource Bg1Brush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                    FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+
+          <TextBlock Grid.Row="2" Grid.Column="0" Text="Stop bit (kabel serial):" VerticalAlignment="Center"
+                     Foreground="{DynamicResource FgPrimaryBrush}" FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <ComboBox Grid.Row="2" Grid.Column="1" x:Name="CmbStopBits" Width="380" Height="34"
+                    Background="{DynamicResource Bg1Brush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                    FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+
+          <TextBlock Grid.Row="3" Grid.Column="0" Text="Cek hasil cetak:" VerticalAlignment="Center"
+                     Foreground="{DynamicResource FgPrimaryBrush}" FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbMethod" Width="380" Height="34"
+                    Background="{DynamicResource Bg1Brush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                    FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+        </Grid>
+
+        <WrapPanel HorizontalAlignment="Center" Margin="0,6,0,0">
+          <Button x:Name="BtnPrintTest" Content="Cetak Tes (F5)"
+                  MinWidth="170" MinHeight="40" Margin="5"
+                  Background="{DynamicResource BgSelectedBrush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                  FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <Button x:Name="BtnTestStatus" Content="Tes Status (F6)"
+                  MinWidth="170" MinHeight="40" Margin="5"
+                  Background="{DynamicResource BgSelectedBrush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                  FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <Button x:Name="BtnLongPrint" Content="Cetak Panjang (F7)"
+                  MinWidth="170" MinHeight="40" Margin="5"
+                  Background="{DynamicResource BgSelectedBrush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                  FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <Button x:Name="BtnCheckMethod" Content="Uji Metode (F8)"
+                  MinWidth="170" MinHeight="40" Margin="5"
+                  Background="{DynamicResource BgSelectedBrush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                  FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+          <Button x:Name="BtnSave" Content="Simpan (F10)"
+                  MinWidth="170" MinHeight="40" Margin="5"
+                  Background="{DynamicResource BgSelectedBrush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                  FontFamily="{DynamicResource JetBrainsMonoFont}" FontSize="13" />
+        </WrapPanel>
+
+        <Border Background="{DynamicResource Bg1Brush}" Padding="12" MinHeight="150">
+          <TextBlock x:Name="LblResult"
+                     Foreground="{DynamicResource FgPrimaryBrush}"
+                     FontFamily="{DynamicResource JetBrainsMonoFont}"
+                     FontSize="13"
+                     TextWrapping="Wrap" />
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</UserControl>

@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using Kasir.Data.Repositories;
 using Microsoft.Data.Sqlite;
 
@@ -21,10 +19,7 @@ namespace Kasir.Hardware
         }
 
         public ReceiptPrinter(ConfigRepository config)
-            : this(RawPrinterFactory.Create(
-                config.Get("printer_kind") ?? "",
-                config.Get("printer_name") ?? "",
-                ParseBaud(config.Get("printer_baud"))))
+            : this(RawPrinterFactory.Create(PrinterSettings.Load(config)))
         {
         }
 
@@ -33,6 +28,33 @@ namespace Kasir.Hardware
         public bool Print(byte[] escPosData)
         {
             return _raw.Send(escPosData);
+        }
+
+        // Prints a receipt and says how it ended. A printer that can read its own status back
+        // (serial, with a status method set) can confirm; every other printer can only report
+        // "sent" or "failed". Never throws.
+        public PrintOutcome PrintWithOutcome(byte[] escPosData)
+        {
+            try
+            {
+                if (_raw is IConfirmingPrinter confirming) return confirming.SendAndConfirm(escPosData);
+                if (_raw is NullRawPrinter) return PrintOutcome.Failed(PrintFailure.NotConfigured, _raw.LastError);
+                return _raw.Send(escPosData)
+                    ? PrintOutcome.SentUnconfirmed()
+                    : PrintOutcome.Failed(PrintFailure.Other, _raw.LastError, DeliveryTracking.MayHaveLeft(_raw));
+            }
+            catch (Exception ex)
+            {
+                // An exception says nothing about how far the send got.
+                return PrintOutcome.FailedBy(ex, bytesMayHaveLeft: true);
+            }
+        }
+
+        // Runs both status read-back methods once, sending no print data. Null when this
+        // printer cannot read a status back at all (not a serial printer).
+        public StatusProbeResult ProbeStatus()
+        {
+            return (_raw as IConfirmingPrinter)?.Probe();
         }
 
         // Polled every 30 s by the footer status; must not send anything to the printer.
@@ -51,30 +73,6 @@ namespace Kasir.Hardware
             {
                 return new ReceiptPrinter(new ConfigRepository(conn));
             }
-        }
-
-        public bool PrintTestReceipt(string storeName)
-        {
-            var receipt = new List<byte[]>();
-            receipt.Add(EscPosCommands.Init);
-            receipt.Add(EscPosCommands.CenterAlign);
-            receipt.Add(EscPosCommands.BoldOn);
-            receipt.Add(EscPosCommands.Text(storeName + "\n"));
-            receipt.Add(EscPosCommands.BoldOff);
-            receipt.Add(EscPosCommands.LeftAlign);
-            receipt.Add(EscPosCommands.Text("================================\n"));
-            receipt.Add(EscPosCommands.Text("TEST PRINT\n"));
-            receipt.Add(EscPosCommands.Text("================================\n"));
-            receipt.Add(EscPosCommands.Text("\n\n\n"));
-            receipt.Add(EscPosCommands.PartialCut);
-
-            byte[] allBytes = receipt.SelectMany(b => b).ToArray();
-            return Print(allBytes);
-        }
-
-        private static int ParseBaud(string s)
-        {
-            return int.TryParse(s, out var b) && b > 0 ? b : RawPrinterFactory.DefaultBaud;
         }
     }
 }

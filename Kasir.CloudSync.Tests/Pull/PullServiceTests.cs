@@ -67,7 +67,7 @@ namespace Kasir.CloudSync.Tests.Pull
 
         private void SeedProduct(string code, string status, long cost)
         {
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = code, Name = code, Price = 500000, CostPrice = cost,
                 Status = status, OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
@@ -665,6 +665,23 @@ namespace Kasir.CloudSync.Tests.Pull
             OnHand("NP0001").Should().Be(500);
         }
 
+        // The till may not create products itself, but a product the website made reaches it:
+        // the request applier is not the till's creation path and must not be gated.
+        [Test]
+        public async Task new_product_request_is_applied_while_the_till_creation_gate_is_closed()
+        {
+            ProductCreationPolicy.IsAllowed(new ConfigRepository(_db)).Should().BeFalse();
+            _source.Add(new PosStockRequest
+            {
+                RequestKind = "NEW_PRODUCT", IdempotencyKey = "NEW_PRODUCT:NP0042", ProductCode = "NP0042",
+                PayloadJson = "{\"name\":\"Sapu Lidi\",\"price\":1500000}", HappenedAt = At(9), CreatedAt = At(9)
+            });
+
+            (await _pull.TickAsync(CancellationToken.None)).Should().Be(1);
+
+            new ProductRepository(_db).GetByCode("NP0042").Name.Should().Be("SAPU LIDI");
+        }
+
         [Test]
         public async Task new_product_for_an_existing_code_changes_nothing()
         {
@@ -833,7 +850,7 @@ namespace Kasir.CloudSync.Tests.Pull
         [Test]
         public async Task new_product_already_here_with_the_same_name_is_a_no_op_that_unblocks_its_stock()
         {
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "NP0010", Name = "KABEL ROL", Price = 900000, CostPrice = 700000, Status = "A",
                 OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

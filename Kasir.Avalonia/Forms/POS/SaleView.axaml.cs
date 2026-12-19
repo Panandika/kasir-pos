@@ -50,9 +50,12 @@ public partial class SaleView : UserControl, INavigationAware
     // Category quick key (AL/AT/PR/PL/MY/LL) the pending price belongs to (PR-K4).
     private string? _pendingCategory;
     private bool _cameraScanOpen;
+    private readonly SaleReceiptPrinter _receiptPrinter;
     private bool _printerHealthChecked;
-    private string _printerStatusText = "";
-    private bool _printerStatusOk;
+    // What is known before any receipt was printed. The footer shows the last real print as
+    // soon as there is one; a till with no printer chosen is neutral, never red.
+    private bool _printerConfigured = true;
+    private string? _printerPortProblem;
 
     // ── Kembalian / TUNAI banner state ──
     private enum BannerState { Subtotal, Tunai, Kembalian }
@@ -71,6 +74,7 @@ public partial class SaleView : UserControl, INavigationAware
         _saleRepo = new SaleRepository(conn);
         _productRepo = new ProductRepository(conn);
         _salesService = new SalesService(conn, _clock);
+        _receiptPrinter = new SaleReceiptPrinter(_configRepo, _saleRepo, _productRepo, _clock, PrintQueue.Current);
         // Cashier identity comes from the shared session populated by LoginView.
         // If missing (e.g. deep link or navigation from a non-login state), fall
         // back to whatever AuthService knows and default to "UNKNOWN"/0 so the
@@ -106,6 +110,14 @@ public partial class SaleView : UserControl, INavigationAware
         _clockTimer.Tick += (_, _) => UpdateFooter();
         _clockTimer.Start();
 
+        // The printer line follows the last real print; recording happens off the UI thread.
+        AttachedToVisualTree += (_, _) =>
+        {
+            LastPrintStatus.Current.Changed += OnLastPrintChanged;
+            UpdatePrinterLine();
+        };
+        DetachedFromVisualTree += (_, _) => LastPrintStatus.Current.Changed -= OnLastPrintChanged;
+
         ViewShortcuts.AutoFocusOnAttach(this, TxtBarcode);
         // No open shift: ask for it as soon as Penjualan opens, before anything is scanned.
         AttachedToVisualTree += (_, _) => Dispatcher.UIThread.Post(PromptShiftOnArrival, DispatcherPriority.Background);
@@ -118,35 +130,45 @@ public partial class SaleView : UserControl, INavigationAware
         if (_printerHealthChecked) return;
         _printerHealthChecked = true;
 
-        // Config is read on this (UI) thread inside RunAsync; only the device probe goes
-        // to the thread pool. _configRepo wraps the shared UI connection.
-        var health = await PrinterHealthCheck.RunAsync(_configRepo);
-        if (!health.Configured)
+        // Started without being awaited: whatever goes wrong here is logged, never left
+        // unobserved, and the sale screen carries on without a printer line.
+        try
         {
-            _printerStatusText = "OFF";
-            _printerStatusOk = false;
-            await Dispatcher.UIThread.InvokeAsync(UpdateFooter);
-            return;
-        }
-
-        var (warning, ok) = (health.Warning, health.Ok);
-
-        _printerStatusOk = ok;
-        _printerStatusText = ok ? "ON" : "OFF";
-        await Dispatcher.UIThread.InvokeAsync(() =>
-        {
-            UpdateFooter();
-            if (warning != null)
+            // Config is read on this (UI) thread inside RunAsync; only the device probe goes
+            // to the thread pool. _configRepo wraps the shared UI connection.
+            var health = await PrinterHealthCheck.RunAsync(_configRepo);
+            _printerConfigured = health.Configured;
+            _printerPortProblem = health.Ok ? null : (health.Warning ?? "tidak tersedia");
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                var hint = FooterStatus.GetDefault(StatusLabel) ?? "";
-                FooterStatus.Show(StatusLabel, "⚠ " + warning + (string.IsNullOrEmpty(hint) ? "" : "  " + hint));
-            }
-        });
+                UpdatePrinterLine();
+                if (health.Warning != null)
+                {
+                    var hint = FooterStatus.GetDefault(StatusLabel) ?? "";
+                    FooterStatus.Show(StatusLabel, "⚠ " + health.Warning + (string.IsNullOrEmpty(hint) ? "" : "  " + hint));
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("Sale.PrinterHealthCheck", ex);
+        }
     }
+
+    // Whether a printer is chosen at all. Read each time the line is drawn (once a second),
+    // so a printer chosen or removed on the printer screens shows without reopening this one.
+    private void RefreshPrinterConfigured()
+    {
+        try { _printerConfigured = !string.IsNullOrWhiteSpace(_configRepo.Get("printer_name")); }
+        catch (Exception ex) { CrashLog.Write("Sale.RefreshPrinterConfigured", ex); }
+    }
+
+    private void OnLastPrintChanged() => Dispatcher.UIThread.Post(UpdatePrinterLine);
 
     public void OnNavigatedTo()
     {
         CheckShift();
+        UpdatePrinterLine();
         Dispatcher.UIThread.Post(() => TxtBarcode.Focus(), DispatcherPriority.Background);
     }
 
@@ -462,13 +484,28 @@ public partial class SaleView : UserControl, INavigationAware
         string today = _clock.Now.ToString("yyyy-MM-dd");
         int cnt = _saleRepo.GetDailyCount(today);
         LblFooter.Text = $"JAM\u2192 {_clock.Now:HH:mm:ss}  MESIN#{regId}  ID#{_cashier.Id}  JRNL#{cnt:D5}";
-        if (!string.IsNullOrEmpty(_printerStatusText))
+        UpdatePrinterLine();
+    }
+
+    // Shows the last real print on its own full-width row, so a long message cannot squeeze
+    // the sale status or the change due. A failure stays red and bold until a later print
+    // goes out; it never blocks scanning or paying.
+    private void UpdatePrinterLine()
+    {
+        RefreshPrinterConfigured();
+        var status = LastPrintStatus.Current;
+        var line = PrinterStatusText.SaleFooter(_printerConfigured, _printerPortProblem, status.Last, status.IsPending);
+        LblPrinterStatus.Text = "🖨 " + line.Text;
+        bool failed = line.Severity == PrintSeverity.Error;
+        LblPrinterStatus.FontWeight = failed ? FontWeight.Bold : FontWeight.Normal;
+        LblPrinterStatus.FontSize = failed ? 14 : 11;
+        LblPrinterStatus.Foreground = line.Severity switch
         {
-            LblPrinterStatus.Text = $"🖨 {_printerStatusText}";
-            LblPrinterStatus.Foreground = _printerStatusOk
-                ? ThemeResources.Brush("SuccessBrush")
-                : ThemeResources.Brush("DangerBrush");
-        }
+            PrintSeverity.Ok => ThemeResources.Brush("SuccessBrush"),
+            PrintSeverity.Warning => ThemeResources.Brush("WarningBrush"),
+            PrintSeverity.Error => ThemeResources.Brush("DangerBrush"),
+            _ => ThemeResources.Brush("FgDimBrush")
+        };
     }
 
     private async void OpenPayment()
@@ -488,10 +525,10 @@ public partial class SaleView : UserControl, INavigationAware
             Sale sale;
             using (var _ = PerfMetrics.Measure(PerfMetrics.SaleCommit))
                 sale = _salesService.CompleteSale(result.CashAmount, result.CardAmount, result.VoucherAmount, result.CardCode, result.CardType, "");
-            FooterStatus.Show(StatusLabel, $"LUNAS: {sale.JournalNo} — Kembali: {Formatting.FormatCurrency(sale.ChangeAmount)}");
-            _ = PrintReceiptAsync(sale);
-            if (result.CashAmount > 0) OpenCashDrawer();
+            // The sale is saved: the cart is finished whatever the printer does next.
             _salesService.ClearCurrentSale();
+            FooterStatus.Show(StatusLabel, $"LUNAS: {sale.JournalNo} — Kembali: {Formatting.FormatCurrency(sale.ChangeAmount)}");
+            PrintReceipt(sale, openDrawer: result.CashAmount > 0);
             RefreshGrid();
             if (sale.ChangeAmount > 0) ShowKembalianBanner(sale.ChangeAmount);
             else UpdateTotals();
@@ -566,10 +603,9 @@ public partial class SaleView : UserControl, INavigationAware
             Sale sale;
             using (var _ = PerfMetrics.Measure(PerfMetrics.SaleCommit))
                 sale = _salesService.CompleteSale(cashCents, 0, 0, "", "", "");
-            FooterStatus.Show(StatusLabel, $"LUNAS: {sale.JournalNo} — Kembali: {Formatting.FormatCurrency(sale.ChangeAmount)}");
-            _ = PrintReceiptAsync(sale);
-            OpenCashDrawer();
             _salesService.ClearCurrentSale();
+            FooterStatus.Show(StatusLabel, $"LUNAS: {sale.JournalNo} — Kembali: {Formatting.FormatCurrency(sale.ChangeAmount)}");
+            PrintReceipt(sale, openDrawer: true);
             TxtBarcode.Text = "";
             RefreshGrid(); UpdateFooter();
             // Show kembalian (overrides the brief Tunai banner). UpdateTotals
@@ -597,53 +633,62 @@ public partial class SaleView : UserControl, INavigationAware
             Sale sale;
             using (var _ = PerfMetrics.Measure(PerfMetrics.SaleCommit))
                 sale = _salesService.CompleteSale(t.NetAmount, 0, 0, "", "", "");
-            FooterStatus.Show(StatusLabel, $"LUNAS (PAS): {sale.JournalNo}");
-            _ = PrintReceiptAsync(sale);
-            OpenCashDrawer();
             _salesService.ClearCurrentSale();
+            FooterStatus.Show(StatusLabel, $"LUNAS (PAS): {sale.JournalNo}");
+            PrintReceipt(sale, openDrawer: true);
             RefreshGrid(); UpdateTotals(); UpdateFooter();
             TxtBarcode.Focus();
         }
         catch (Exception ex) { _ = MsgBox.Show(NavigationService.Owner, "Gagal: " + ex.Message); }
     }
 
-    private async Task PrintReceiptAsync(Sale sale)
+    // The sale is already saved. It goes to the print queue as one job (cash drawer kick in
+    // front of the receipt, one port session) and the screen goes on at once; how it ended
+    // goes to the printer line. The printer cannot fail or undo the sale.
+    private void PrintReceipt(Sale sale, bool openDrawer) => _ = PrintReceiptAsync(sale, openDrawer);
+
+    private async Task PrintReceiptAsync(Sale sale, bool openDrawer)
     {
         try
         {
-            string? printerName = _configRepo.Get("printer_name");
-            if (string.IsNullOrEmpty(printerName)) return;
-            var items = _saleRepo.GetItemsByJournalNo(sale.JournalNo);
-            // sale_items has no product name column; look it up so the item line shows
-            // the name the cashier saw, not the code a second time.
-            foreach (var item in items)
-                item.ProductName ??= item.ProductCode == SalesService.MiscProductCode
-                    ? SalesService.MiscProductName
-                    : _productRepo.GetByCode(item.ProductCode)?.Name;
-            byte[] data = new ReceiptBuilder().BuildSaleReceipt(sale, items,
-                _configRepo.Get("store_name") ?? "TOKO", null, _clock.Now,
-                ReceiptBuilder.ResolveWidth(_configRepo.Get(ReceiptBuilder.WidthConfigKey)),
-                _configRepo.Get("store_address"), _configRepo.Get("store_tagline"));
-            // Build on the UI thread: the constructor reads config through the shared
-            // connection. Print() only talks to the device.
-            var printer = new ReceiptPrinter(_configRepo);
-            bool ok = await Task.Run(() => printer.Print(data));
-            if (!ok) await MsgBox.Show(NavigationService.Owner, "Struk tidak tercetak.\n" + (printer.LastError ?? "(tidak ada detail error)"));
+            var result = await _receiptPrinter.PrintSaleAsync(sale, openDrawer);
+            // No printer chosen is not a fault, and the drawer cannot open without one; for
+            // any other reason the kick did not (certainly) go out, the cashier is told why,
+            // and told "maybe" when it is not known whether it did.
+            var drawer = result.Drawer;
+            if (openDrawer && drawer != null && !drawer.DataSent && drawer.Failure != PrintFailure.NotConfigured)
+                FooterStatus.Show(StatusLabel, "⚠ " + drawer.DrawerProblem);
         }
-        catch (Exception ex) { await MsgBox.Show(NavigationService.Owner, "Print error: " + ex.Message); }
+        catch (Exception ex)
+        {
+            CrashLog.Write("Sale.PrintReceipt", ex);
+        }
     }
 
-    private void OpenCashDrawer()
+    // F11: the drawer on its own, as one more job in the print queue so it can never cut
+    // into a receipt that is going out. "Laci dibuka." only once the kick went out.
+    private async Task OpenDrawerAsync()
     {
         try
         {
-            string? p = _configRepo.Get("printer_name");
-            if (string.IsNullOrEmpty(p)) return;
+            var settings = PrinterSettings.Load(_configRepo);
+            if (string.IsNullOrWhiteSpace(settings.Name))
+            {
+                FooterStatus.Show(StatusLabel, "Printer belum diatur: laci tidak bisa dibuka.");
+                return;
+            }
             var drawer = new CashDrawer(_configRepo);
-            if (!drawer.Open() && !string.IsNullOrEmpty(drawer.LastError))
-                FooterStatus.Show(StatusLabel, "⚠ Laci: " + drawer.LastError);
+            var bound = PrintTiming.JobBound(EscPosCommands.KickDrawerPin0.Length, settings.Baud);
+            var outcome = await PrintQueue.Current.Enqueue(new PrintJob("Laci", drawer.OpenWithOutcome, bound, showInFooter: false, target: settings.Name));
+            FooterStatus.Show(StatusLabel, outcome.DataSent
+                ? "Laci dibuka."
+                : "⚠ " + outcome.DrawerProblem);
         }
-        catch (Exception ex) { FooterStatus.Show(StatusLabel, "⚠ Laci error: " + ex.Message); }
+        catch (Exception ex)
+        {
+            CrashLog.Write("Sale.OpenDrawer", ex);
+            FooterStatus.Show(StatusLabel, "⚠ Laci tidak terbuka: " + ex.Message);
+        }
     }
 
     // ── Inline product search ──────────────────────────────────────
@@ -763,7 +808,7 @@ public partial class SaleView : UserControl, INavigationAware
                 if (ok) { _salesService.ClearCurrentSale(); RefreshGrid(); UpdateTotals(); FooterStatus.Show(StatusLabel, "Transaksi dibatalkan."); }
             }
         }
-        else if (KeyboardRouter.IsF11(e)) { e.Handled = true; OpenCashDrawer(); FooterStatus.Show(StatusLabel, "Laci dibuka."); }
+        else if (KeyboardRouter.IsF11(e)) { e.Handled = true; _ = OpenDrawerAsync(); }
         else if (e.Key == Key.Add || e.Key == Key.OemPlus) { e.Handled = true; DoExactPayment(); }
         else if (KeyboardRouter.IsEscape(e))
         {

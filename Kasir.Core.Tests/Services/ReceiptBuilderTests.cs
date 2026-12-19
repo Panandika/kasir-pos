@@ -185,12 +185,12 @@ namespace Kasir.Tests.Services
             wide.Should().OnlyContain(l => l.Length <= 48);
         }
 
-        [TestCase(null, 32)]
-        [TestCase("", 32)]
-        [TestCase("abc", 32)]
-        [TestCase("40.5", 32)]
-        [TestCase("0", 32)]
-        [TestCase("-40", 32)]
+        [TestCase(null, 40)]
+        [TestCase("", 40)]
+        [TestCase("abc", 40)]
+        [TestCase("40.5", 40)]
+        [TestCase("0", 40)]
+        [TestCase("-40", 40)]
         [TestCase("40", 40)]
         [TestCase(" 40 ", 40)]
         [TestCase("32", 32)]
@@ -322,7 +322,8 @@ namespace Kasir.Tests.Services
         [Test]
         public void Header_IsCenteredAndStoreNameBold()
         {
-            byte[] receipt = _builder.BuildSaleReceipt(CreateTestSale(), CreateTestItems(), "TOKO", "ADM", SaleTime, 32);
+            byte[] receipt = _builder.BuildSaleReceipt(CreateTestSale(), CreateTestItems(), "TOKO", "ADM", SaleTime, 32,
+                font: ReceiptFont.Normal);
 
             byte[] start = EscPosCommands.Init
                 .Concat(EscPosCommands.CenterAlign)
@@ -356,17 +357,183 @@ namespace Kasir.Tests.Services
         }
 
         [Test]
-        public void UsesNoFontOrCharacterSizeCommands()
+        public void NormalFont_UsesNoFontOrCharacterSizeCommands()
         {
-            byte[] receipt = _builder.BuildSaleReceipt(CreateSampleSale(), CreateSampleItems(), "TOKO", "ADM", SaleTime, 40);
+            byte[] receipt = _builder.BuildSaleReceipt(CreateSampleSale(), CreateSampleItems(), "TOKO", "ADM", SaleTime, 40,
+                font: ReceiptFont.Normal);
 
-            // ESC ! (print mode), ESC M (font), GS ! (character size) must never be sent.
+            // ESC ! (print mode), ESC M (font), GS ! (character size) are not sent in the normal font.
             IndexOf(receipt, new byte[] { 0x1B, 0x21 }).Should().Be(-1);
             IndexOf(receipt, new byte[] { 0x1B, 0x4D }).Should().Be(-1);
             IndexOf(receipt, new byte[] { 0x1D, 0x21 }).Should().Be(-1);
         }
 
         // ── Helpers ───────────────────────────────────────────────────
+
+        // ── Text the printer cannot print ──────────────────────────────
+
+        private static readonly string[] AwkwardNames =
+        {
+            "Kopi Susu \u00e9 \u00f1 \u00fc",
+            "Teh \uD83C\uDF75 Hijau \uD83C\uDF75\uD83C\uDF75",
+            "\u65e5\u672c\u8a9e\u306e\u5546\u54c1\u540d BESAR",
+            "Roti \u2122 \u20ac \u2013 \u201cmanis\u201d",
+            "\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00"
+        };
+
+        // The line is measured the way it is sent: one printed position per character the
+        // printer receives, so the amount lands exactly on the right edge.
+        [Test]
+        public void NamesWithUnprintableCharacters_StillFillTheLineExactly_AtEveryWidth(
+            [Values(32, 40, 48)] int width, [ValueSource(nameof(AwkwardNames))] string name)
+        {
+            var items = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = name, Quantity = 1, UnitPrice = 1500000, Value = 1500000 }
+            };
+
+            var lines = Print(CreateTestSale(), items, "TOKO", "ADM", width);
+
+            lines.Should().OnlyContain(l => l.Length <= width);
+            int firstRule = lines.FindIndex(l => l.StartsWith("===="));
+            string itemLine = lines[firstRule + 1];
+            itemLine.Length.Should().Be(width, "name + spaces + amount must reach the right edge");
+            itemLine.TrimEnd().Should().Be(itemLine, "the amount, not a space, is at the edge");
+        }
+
+        [Test]
+        public void SurrogatePair_IsOneCharacterSent_SoNeighboursStayInPlace()
+        {
+            var items = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = "AB\uD83D\uDE00CD", Quantity = 1, UnitPrice = 100000, Value = 100000 }
+            };
+
+            var lines = Print(CreateTestSale(), items, "TOKO", "ADM", 40);
+
+            lines.Should().Contain(l => l.StartsWith("AB?CD "));
+        }
+
+        [Test]
+        public void LoneSurrogate_BecomesAQuestionMark_AndDoesNotThrow()
+        {
+            var items = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = "A\uD83DB", Quantity = 1, UnitPrice = 100000, Value = 100000 }
+            };
+
+            List<string> lines = null;
+            Action act = () => lines = Print(CreateTestSale(), items, "TOKO", "ADM", 40);
+
+            act.Should().NotThrow();
+            lines.Should().Contain(l => l.StartsWith("A?B "));
+        }
+
+        // Symbols the code page encoder turns into control codes (ESC, GS, DLE, LF, CR ...), real
+        // control characters and a combining mark, in every text field of the receipt.
+        private const string HostileText =
+            "A\u2190B\u2194C\u25BAD\u25D9E\u266AF\u25CBG\u263AH\n\tI\u001BJ\u001DK e\u0301 L";
+
+        private static int[] ControlByteCounts(byte[] bytes)
+        {
+            var counts = new int[0x21];
+            foreach (byte b in bytes)
+            {
+                if (b < 0x20) counts[b]++;
+                else if (b == 0x7F) counts[0x20]++;
+            }
+            return counts;
+        }
+
+        // Same layout, harmless letters: the receipt must contain exactly the same control
+        // bytes (the builder's own commands and line feeds), no more.
+        [TestCase(32)]
+        [TestCase(40)]
+        [TestCase(48)]
+        public void HostileText_AddsNoControlByteToTheReceipt_AtEveryWidth(int width)
+        {
+            string harmless = new string('X', HostileText.Length);
+            var hostileItems = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = HostileText, Quantity = 1, UnitPrice = 100000, Value = 100000 }
+            };
+            var harmlessItems = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = harmless, Quantity = 1, UnitPrice = 100000, Value = 100000 }
+            };
+            var hostileSale = CreateTestSale();
+            hostileSale.MemberCode = HostileText;
+            var harmlessSale = CreateTestSale();
+            harmlessSale.MemberCode = harmless;
+
+            byte[] hostile = _builder.BuildSaleReceipt(hostileSale, hostileItems, HostileText, HostileText, SaleTime, width,
+                HostileText, HostileText);
+            byte[] plain = _builder.BuildSaleReceipt(harmlessSale, harmlessItems, harmless, harmless, SaleTime, width,
+                harmless, harmless);
+
+            ControlByteCounts(hostile).Should().Equal(ControlByteCounts(plain),
+                "text can never add an ESC, GS, DLE, CR, TAB or extra line feed to what the printer receives");
+        }
+
+        [TestCase(32)]
+        [TestCase(40)]
+        [TestCase(48)]
+        public void HostileProductName_PrintsAsQuestionMarks_AndKeepsTheLineExact(int width)
+        {
+            var items = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = "A\u2190B\u2194C\u25BAD\u25D9E\u266AF", Quantity = 1, UnitPrice = 100000, Value = 100000 }
+            };
+
+            var lines = Print(CreateTestSale(), items, "TOKO", "ADM", width);
+
+            int firstRule = lines.FindIndex(l => l.StartsWith("===="));
+            lines[firstRule + 1].Should().StartWith("A?B?C?D?E?F ");
+            lines[firstRule + 1].Length.Should().Be(width);
+        }
+
+        [Test]
+        public void LettersThePrinterHas_AreKept()
+        {
+            var items = new List<SaleItem>
+            {
+                new SaleItem { ProductCode = "P1", ProductName = "Caf\u00e9 \u00d1and\u00fa", Quantity = 1, UnitPrice = 100000, Value = 100000 }
+            };
+
+            Print(CreateTestSale(), items, "TOKO", "ADM", 40)
+                .Should().Contain(l => l.StartsWith("Caf\u00e9 \u00d1and\u00fa "));
+        }
+
+        [TestCase(32)]
+        [TestCase(40)]
+        [TestCase(48)]
+        public void HeaderAndMemberText_WithEmojiAndForeignLetters_NeverExceedsTheWidth(int width)
+        {
+            var sale = CreateSampleSale();
+            sale.MemberCode = "\uD83D\uDE00\uD83D\uDE00\u65e5\u672c\u8a9e-MEMBER-CODE-LONG";
+            sale.PointValue = 12;
+
+            var lines = Print(sale, CreateSampleItems(), "TOKO \uD83C\uDF75 BERKAH \u65e5\u672c\u8a9e SENTOSA JAYA ABADI",
+                "\uD83D\uDE00ADM", width,
+                address: "JL. \uD83C\uDF75\uD83C\uDF75\uD83C\uDF75 MERDEKA NO. 1 \u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+                tagline: "\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e");
+
+            lines.Should().OnlyContain(l => l.Length <= width);
+        }
+
+        [Test]
+        public void ASaleWithNoItems_PrintsWithoutThrowing()
+        {
+            Action empty = () => _builder.BuildSaleReceipt(CreateTestSale(), new List<SaleItem>(), "TOKO", "ADM", SaleTime, 40, null, null);
+            Action missing = () => _builder.BuildSaleReceipt(CreateTestSale(), null, "TOKO", "ADM", SaleTime, 40, null, null);
+            Action reprint = () => _builder.BuildReprintReceipt(CreateTestSale(), new List<SaleItem>(), "TOKO", "ADM", 40, null, null);
+
+            empty.Should().NotThrow();
+            missing.Should().NotThrow();
+            reprint.Should().NotThrow();
+            _builder.BuildSaleReceipt(CreateTestSale(), new List<SaleItem>(), "TOKO", "ADM", SaleTime, 40, null, null)
+                .Length.Should().BeGreaterThan(20);
+        }
 
         private List<string> Print(Sale sale, List<SaleItem> items, string storeName, string alias, int width,
             string address = null, string tagline = null)

@@ -69,6 +69,8 @@ public class QuickProductViewTests
         Dispatcher.UIThread.RunJobs();
         DbConnection.FirstRunHandler = () => new FirstRunResult { Choice = "seed" };
         DbConnection.InitializeDatabase();
+        // Creating products at the till is off by default; these tests exercise the form itself.
+        new ConfigRepository(DbConnection.GetConnection()).Set(ProductCreationPolicy.ConfigKey, "true");
         _view = new QuickProductView(1);
         NavigationService.Navigate(_view);
         Pump();

@@ -254,6 +254,8 @@ public partial class ProductView : UserControl
         }
         // Practice till (register 99): a stored price may not change; say so, save nothing.
         catch (PriceChangeBlockedException ex) { await MsgBox.Show(NavigationService.Owner, ex.Message); }
+        // Products are added on the website, not at the till.
+        catch (ProductCreationBlockedException ex) { await MsgBox.Show(NavigationService.Owner, ex.Message); }
         catch (Exception ex) { await MsgBox.Show(NavigationService.Owner, "Gagal: " + ex.Message); }
     }
 
@@ -301,6 +303,8 @@ public partial class ProductView : UserControl
         else if (KeyboardRouter.IsInsert(e))
         {
             e.Handled = true;
+            string? blocked = _productRepo.CreateBlockedReason;
+            if (blocked != null) { SetStatus(blocked); return; }
             _currentProduct = new Product();
             PopulateDetail(_currentProduct);
             SetDetailEnabled(true);

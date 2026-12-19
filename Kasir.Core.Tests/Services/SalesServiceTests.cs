@@ -45,7 +45,7 @@ namespace Kasir.Tests.Services
 
             // Seed products
             var productRepo = new ProductRepository(_db);
-            productRepo.Insert(new Product
+            productRepo.InsertFromSystem(new Product
             {
                 ProductCode = "P001",
                 Name = "MINYAK GORENG 2L",
@@ -59,7 +59,7 @@ namespace Kasir.Tests.Services
                 IsConsignment = "N"
             });
 
-            productRepo.Insert(new Product
+            productRepo.InsertFromSystem(new Product
             {
                 ProductCode = "P002",
                 Name = "SABUN CUCI 800G",
@@ -71,7 +71,7 @@ namespace Kasir.Tests.Services
                 IsConsignment = "N"
             });
 
-            productRepo.Insert(new Product
+            productRepo.InsertFromSystem(new Product
             {
                 ProductCode = "P003",
                 Name = "GULA PASIR 1KG",
@@ -656,7 +656,7 @@ namespace Kasir.Tests.Services
 
         private void SeedProduct(string code, string name, string status = "A", long price = 1000000)
         {
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = code,
                 Name = name,

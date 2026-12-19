@@ -28,7 +28,7 @@ namespace Kasir.Tests.Data
             _db = TestDb.Create();
             _repo = new ProductRepository(_db);
             _config = new ConfigRepository(_db);
-            _repo.Insert(Product("P001"));
+            _repo.InsertFromSystem(Product("P001"));
         }
 
         [TearDown]
@@ -129,7 +129,7 @@ namespace Kasir.Tests.Data
         {
             _config.Set("register_id", "99");
 
-            Action act = () => _repo.Insert(Product("P002"));
+            Action act = () => _repo.InsertFromSystem(Product("P002"));
 
             act.Should().NotThrow();
             _repo.GetByCode("P002").Price.Should().Be(2500000);

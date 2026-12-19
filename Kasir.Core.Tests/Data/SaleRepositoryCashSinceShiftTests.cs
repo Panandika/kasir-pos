@@ -21,7 +21,7 @@ namespace Kasir.Tests.Data
             _repo = new SaleRepository(_db);
 
             var prodRepo = new ProductRepository(_db);
-            prodRepo.Insert(new Product
+            prodRepo.InsertFromSystem(new Product
             {
                 ProductCode = "P1",
                 Name = "Item",

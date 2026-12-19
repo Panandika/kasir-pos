@@ -43,7 +43,7 @@ namespace Kasir.CloudSync.Tests.Pull
             _config.Set("register_id", "01");
             _config.Set(InventoryService.CostEngineOwnsCostPriceKey, "true");
             _products = new ProductRepository(_db);
-            _products.Insert(new Product
+            _products.InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "P001", Price = 800000, CostPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

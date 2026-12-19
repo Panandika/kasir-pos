@@ -27,8 +27,8 @@ namespace Kasir.Tests.Services
             _clock = new FakeClock(new DateTime(2026, 4, 4, 14, 30, 0));
             new ConfigRepository(_db).Set("register_id", "02");
             var repo = new ProductRepository(_db);
-            repo.Insert(Product("P-ACT", "BARANG AKTIF", "A"));
-            repo.Insert(Product("P-INA", "BARANG NONAKTIF", "I"));
+            repo.InsertFromSystem(Product("P-ACT", "BARANG AKTIF", "A"));
+            repo.InsertFromSystem(Product("P-INA", "BARANG NONAKTIF", "I"));
             _service = new SalesService(_db, _clock);
             _service.SetCashier("ADM", 1);
         }

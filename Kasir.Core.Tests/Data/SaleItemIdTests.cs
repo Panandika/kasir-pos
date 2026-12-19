@@ -22,7 +22,7 @@ namespace Kasir.Tests.Data
         {
             _db = TestDb.Create();
             _repo = new SaleRepository(_db);
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P1", Name = "Item", Price = 1000000, CostPrice = 800000, Status = "A"
             });

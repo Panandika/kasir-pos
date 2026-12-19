@@ -2,18 +2,23 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Kasir.Auth;
 using Kasir.Avalonia.Forms.POS;
 using Kasir.Avalonia.Forms.Shared;
 using Kasir.Avalonia.Navigation;
+using Kasir.Avalonia.Infrastructure;
 using Kasir.Data;
 using Kasir.Data.Repositories;
+using Kasir.Hardware;
 using Kasir.Models;
 using Microsoft.Data.Sqlite;
 using NUnit.Framework;
@@ -84,8 +89,9 @@ public class SaleFlowTests
         DbConnection.InitializeDatabase();
         var conn = DbConnection.GetConnection();
         if (withShift) OpenShiftInDb();
-        // No receipt printer in the test: a failed print would add its own message box.
+        // No receipt printer in the test; the last-print line is process-wide, so start it clean.
         new ConfigRepository(conn).Set("printer_name", "");
+        LastPrintStatus.Current.Clear();
         CurrentSession.User = new User { Id = 1, Alias = "TES" };
         _view = new SaleView(new AuthService(conn));
         NavigationService.Navigate(_view);
@@ -353,24 +359,306 @@ public class SaleFlowTests
         AssertBarcodeReady("after a completed sale");
     }
 
-    [AvaloniaTest]
-    public void AfterSale_PrinterErrorMessage_ThenCodeBoxIsReady()
-    {
-        OpenSaleScreen(withShift: true);
-        new ConfigRepository(DbConnection.GetConnection()).Set("printer_name", "PRINTER-TIDAK-ADA");
-        AddMiscItem("10000");
-        Press(Key.F5);
-        Press(Key.Enter);
+    private TextBlock PrinterLine => _view!.FindControl<TextBlock>("LblPrinterStatus")!;
 
+    private void WaitUntil(Func<bool> condition)
+    {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (!(OverlayHost.Content is MsgBoxOverlay) && sw.Elapsed < TimeSpan.FromSeconds(10))
+        while (!condition() && sw.Elapsed < TimeSpan.FromSeconds(10))
         {
             Pump();
             System.Threading.Thread.Sleep(20);
         }
-        Assert.That(OverlayHost.Content, Is.InstanceOf<MsgBoxOverlay>(), "precondition: the print failure is reported");
+        Pump();
+    }
+
+    // A printer that cannot be reached must not cost the cashier a dialog, the sale or the next
+    // scan: the sale is saved, the footer shows a lasting red line, and scanning goes on.
+    [AvaloniaTest]
+    public void AfterSale_PrinterFailure_ShowsALastingRedLine_NoDialog_AndScanningContinues()
+    {
+        OpenSaleScreen(withShift: true);
+        var config = new ConfigRepository(DbConnection.GetConnection());
+        config.Set("printer_kind", "serial");
+        config.Set("printer_name", "COM98");
+        AddMiscItem("10000");
+        Press(Key.F5);
         Press(Key.Enter);
-        AssertBarcodeReady("after the receipt-printer message");
+
+        WaitUntil(() => PrinterLine.Text!.Contains("TIDAK TERCETAK"));
+
+        Assert.That(PrinterLine.Text, Does.Contain("TIDAK TERCETAK: port printer tidak ditemukan"));
+        Assert.That(PrinterLine.FontWeight, Is.EqualTo(FontWeight.Bold), "a failure stands out");
+        Assert.That(PrinterLine.Foreground, Is.EqualTo(ThemeResources.Brush("DangerBrush")));
+        Assert.That(new SaleRepository(DbConnection.GetConnection()).GetDailyCount(DateTime.Now.ToString("yyyy-MM-dd")),
+            Is.EqualTo(1), "the sale is saved");
+        AssertBarcodeReady("after a failed receipt print (no dialog)");
+
+        AddMiscItem("5000");
+        Assert.That(ItemCount, Is.EqualTo(1), "the next scan works");
+        Assert.That(PrinterLine.Text, Does.Contain("TIDAK TERCETAK"), "the red line stays until a print goes out");
+    }
+
+    [AvaloniaTest]
+    public void RedLine_IsReplacedByTheNextPrintThatGoesOut()
+    {
+        OpenSaleScreen(withShift: true);
+        new ConfigRepository(DbConnection.GetConnection()).Set("printer_name", "COM98");
+        LastPrintStatus.Current.Record(PrintOutcome.Failed(PrintFailure.PaperOut).ForReceipt("KLR-01-0001"));
+        Pump();
+        Assert.That(PrinterLine.Text, Does.Contain("KLR-01-0001 TIDAK TERCETAK: kertas habis"));
+
+        LastPrintStatus.Current.Record(PrintOutcome.SentUnconfirmed().ForReceipt("KLR-01-0002"));
+        Pump();
+
+        Assert.That(PrinterLine.Text, Does.Contain("terkirim, periksa kertas").And.Not.Contain("TIDAK"));
+        Assert.That(PrinterLine.Foreground, Is.EqualTo(ThemeResources.Brush("WarningBrush")));
+    }
+
+    private TextBlock StatusText => _view!.FindControl<TextBlock>("StatusLabel")!;
+
+    // The printer line stands on its own row, full width, so a long message cannot take
+    // room from the sale status ("LUNAS ... Kembali ...") next to the clock and journal number.
+    [AvaloniaTest]
+    public void LongPrinterMessage_AtTheSmallestScreenWidth_DoesNotSqueezeTheSaleStatus()
+    {
+        OpenSaleScreen(withShift: true);
+        _window.Width = 1024;
+        new ConfigRepository(DbConnection.GetConnection()).Set("printer_name", "COM98");
+        Pump();
+        var row = _view!.FindControl<Border>("PrinterLineRow")!;
+        var footerBefore = StatusText.Bounds.Width;
+
+        LastPrintStatus.Current.Record(PrintOutcome.SentWithProblem(PrintFailure.PaperOut)
+            .ForReceipt("KLR-01-2612-0007-WITH-A-VERY-LONG-REFERENCE-TO-FORCE-WRAPPING-ON-A-SMALL-SCREEN"));
+        Pump();
+
+        Assert.That(PrinterLine.Text, Does.Contain("mungkin tercetak setelah diperbaiki"));
+        Assert.That(Grid.GetRow(row), Is.EqualTo(3), "own row above the footer");
+        Assert.That(Grid.GetRow((Control)StatusText.Parent!), Is.EqualTo(4), "footer below the printer line");
+        Assert.That(row.Bounds.Width, Is.EqualTo(((Control)row.Parent!).Bounds.Width).Within(1), "full width");
+        Assert.That(StatusText.Bounds.Width, Is.EqualTo(footerBefore).Within(1), "sale status keeps its room");
+        Assert.That(PrinterLine.TextWrapping, Is.EqualTo(TextWrapping.Wrap));
+    }
+
+    // The cart is finished the moment the sale is saved: nothing the screen does next (status
+    // text, drawer, print) can leave the saved sale in the cart to be sold twice.
+    [AvaloniaTest]
+    public void TheCartIsEmptyAlreadyWhenTheLunasStatusAppears()
+    {
+        OpenSaleScreen(withShift: true);
+        var service = (Kasir.Services.SalesService)typeof(SaleView)
+            .GetField("_salesService", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(_view)!;
+        AddMiscItem("10000");
+        int itemsWhenLunasShown = -1;
+        StatusText.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == TextBlock.TextProperty && (e.NewValue as string)?.StartsWith("LUNAS") == true)
+                itemsWhenLunasShown = service.CurrentItems.Count;
+        };
+
+        Press(Key.F5);
+        Press(Key.Enter);
+
+        Assert.That(itemsWhenLunasShown, Is.EqualTo(0));
+    }
+
+    // A cash sale whose drawer kick could not go out says why, in the status line.
+    [AvaloniaTest]
+    public void CashSale_WhenThePrinterCannotBeReached_SaysTheDrawerDidNotOpen()
+    {
+        OpenSaleScreen(withShift: true);
+        var config = new ConfigRepository(DbConnection.GetConnection());
+        config.Set("printer_kind", "serial");
+        config.Set("printer_name", "COM98");
+        AddMiscItem("10000");
+        Press(Key.F5);
+        Press(Key.Enter);
+
+        WaitUntil(() => StatusText.Text!.Contains("Laci tidak terbuka"));
+
+        Assert.That(StatusText.Text, Does.Contain("Laci tidak terbuka: port printer tidak ditemukan"));
+    }
+
+    // No printer chosen is a normal till, not a print failure: nothing red, nothing recorded.
+    [AvaloniaTest]
+    public void SaleWithNoPrinterChosen_IsNeutral_NotRed_AndRecordsNoFailure()
+    {
+        OpenSaleScreen(withShift: true);
+        AddMiscItem("10000");
+
+        Press(Key.F5);
+        Press(Key.Enter);
+        Pump();
+
+        Assert.That(ItemCount, Is.EqualTo(0), "the sale went through");
+        Assert.That(LastPrintStatus.Current.Last, Is.Null, "no failed receipt is recorded for a till without a printer");
+        Assert.That(PrinterLine.Text, Does.Contain("Printer belum diatur"));
+        Assert.That(PrinterLine.Foreground, Is.Not.EqualTo(ThemeResources.Brush("DangerBrush")));
+        Assert.That(PrinterLine.FontWeight, Is.Not.EqualTo(FontWeight.Bold));
+        Assert.That(StatusText.Text, Does.Not.Contain("Laci tidak terbuka"));
+    }
+
+    [AvaloniaTest]
+    public void WhileAReceiptIsGoingOut_AfterAGoodPrint_ThePrinterLineSaysMencetak_Neutral()
+    {
+        OpenSaleScreen(withShift: true);
+        new ConfigRepository(DbConnection.GetConnection()).Set("printer_name", "COM98");
+        LastPrintStatus.Current.Record(PrintOutcome.Confirmed().ForReceipt("KLR-01-0001"));
+        Pump();
+
+        LastPrintStatus.Current.BeginPending();
+        Pump();
+        Assert.That(PrinterLine.Text, Does.Contain("Mencetak...").And.Not.Contain("bermasalah"));
+        Assert.That(PrinterLine.Foreground, Is.Not.EqualTo(ThemeResources.Brush("DangerBrush")));
+
+        LastPrintStatus.Current.CompletePending(PrintOutcome.Confirmed().ForReceipt("KLR-01-0002"));
+        Pump();
+        Assert.That(PrinterLine.Text, Does.Contain("Struk diterima printer").And.Not.Contain("tercetak"));
+    }
+
+    // A receipt going out must not hide that the one before it failed.
+    [AvaloniaTest]
+    public void WhileAReceiptIsGoingOut_AfterAFailure_ThePrinterLineStaysRed_AndSaysBoth()
+    {
+        OpenSaleScreen(withShift: true);
+        new ConfigRepository(DbConnection.GetConnection()).Set("printer_name", "COM98");
+        LastPrintStatus.Current.Record(PrintOutcome.Failed(PrintFailure.Offline).ForReceipt("KLR-01-0001"));
+        Pump();
+
+        LastPrintStatus.Current.BeginPending();
+        LastPrintStatus.Current.BeginPending();
+        Pump();
+
+        Assert.That(PrinterLine.Text, Does.Contain("Mencetak...").And.Contain("struk sebelumnya bermasalah")
+            .And.Contain("KLR-01-0001").And.Contain("printer mati atau offline"));
+        Assert.That(PrinterLine.Foreground, Is.EqualTo(ThemeResources.Brush("DangerBrush")));
+        Assert.That(PrinterLine.FontWeight, Is.EqualTo(FontWeight.Bold));
+
+        LastPrintStatus.Current.CompletePending(PrintOutcome.Confirmed().ForReceipt("KLR-01-0002"));
+        LastPrintStatus.Current.CompletePending(PrintOutcome.Confirmed().ForReceipt("KLR-01-0003"));
+        Pump();
+        Assert.That(PrinterLine.Text, Does.Contain("Struk diterima printer"));
+    }
+
+    // The printer is stuck on an earlier job: new sales are not sent behind it. They were never
+    // started, so the lines say plainly that nothing was sent (not "maybe"), and what to do.
+    // What is stuck is a call that cannot be cancelled: it is returned by StickThePrinter as a
+    // gate to open and a signal that says the call has really come back.
+    private sealed class StuckPrinter
+    {
+        public readonly ManualResetEventSlim Hang = new ManualResetEventSlim(false);
+        public readonly ManualResetEventSlim Returned = new ManualResetEventSlim(false);
+    }
+
+    private static async Task<StuckPrinter> StickThePrinter()
+    {
+        var stuckPrinter = new StuckPrinter();
+        var stuck = await PrintQueue.Current.Enqueue(new PrintJob("STUCK",
+            () => { stuckPrinter.Hang.Wait(); stuckPrinter.Returned.Set(); return PrintOutcome.Confirmed(); },
+            TimeSpan.FromMilliseconds(150), showInFooter: false));
+        Assert.That(stuck.Failure, Is.EqualTo(PrintFailure.NotResponding));
+        return stuckPrinter;
+    }
+
+    // Lets the stuck call return, waits for its signal (not a fixed number of tries), and then
+    // until the queue prints again, so the next test starts on a working queue. A queue that
+    // does not come back is a failure here, not a silent leftover for the tests after it.
+    private static async Task FreeThePrinter(StuckPrinter stuckPrinter)
+    {
+        stuckPrinter.Hang.Set();
+        Assert.That(stuckPrinter.Returned.Wait(TimeSpan.FromSeconds(30)), Is.True, "the stuck call returned");
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (true)
+        {
+            var probe = await PrintQueue.Current.Enqueue(new PrintJob("FREE", () => PrintOutcome.SentUnconfirmed(),
+                TimeSpan.FromSeconds(5), showInFooter: false));
+            if (probe.Failure != PrintFailure.StillStuck) return;
+            Assert.That(DateTime.UtcNow, Is.LessThan(deadline), "the queue prints again after the stuck call returned");
+            await Task.Delay(10);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task CashSale_WhenThePrinterIsStillStuck_SaysNothingWasSent_AndWhatToDo()
+    {
+        OpenSaleScreen(withShift: true);
+        var config = new ConfigRepository(DbConnection.GetConnection());
+        config.Set("printer_kind", "serial");
+        config.Set("printer_name", "COM98");
+        var stuckPrinter = await StickThePrinter();
+        try
+        {
+            AddMiscItem("10000");
+            Press(Key.F5);
+            Press(Key.Enter);
+
+            WaitUntil(() => StatusText.Text!.Contains("Laci"));
+
+            Assert.That(StatusText.Text, Does.Contain("Laci tidak terbuka: printer masih macet dari cetakan sebelumnya"));
+            Assert.That(StatusText.Text, Does.Not.Contain("mungkin"));
+            Assert.That(PrinterLine.Text, Does.Contain("TIDAK TERCETAK: printer masih macet"));
+            Assert.That(PrinterLine.Text, Does.Contain("tutup dan buka lagi program"));
+            Assert.That(PrinterLine.Text, Does.Not.Contain("MUNGKIN"));
+        }
+        finally { await FreeThePrinter(stuckPrinter); }
+    }
+
+    [AvaloniaTest]
+    public async Task F11_WhenThePrinterIsStillStuck_SaysTheDrawerDidNotOpen_AndWhatToDo()
+    {
+        OpenSaleScreen(withShift: true);
+        var config = new ConfigRepository(DbConnection.GetConnection());
+        config.Set("printer_kind", "serial");
+        config.Set("printer_name", "COM98");
+        var stuckPrinter = await StickThePrinter();
+        try
+        {
+            Press(Key.F11);
+            WaitUntil(() => StatusText.Text!.Contains("Laci tidak") || StatusText.Text!.Contains("Laci dibuka."));
+
+            Assert.That(StatusText.Text, Does.Contain("Laci tidak terbuka: printer masih macet dari cetakan sebelumnya"));
+            Assert.That(StatusText.Text, Does.Contain("tutup dan buka lagi program"));
+        }
+        finally { await FreeThePrinter(stuckPrinter); }
+    }
+
+    // F11 says the drawer opened only once the kick went out; otherwise it says why not.
+    [AvaloniaTest]
+    public void F11_WhenThePrinterCannotBeReached_SaysWhyTheDrawerDidNotOpen()
+    {
+        OpenSaleScreen(withShift: true);
+        var config = new ConfigRepository(DbConnection.GetConnection());
+        config.Set("printer_kind", "serial");
+        config.Set("printer_name", "COM98");
+
+        Press(Key.F11);
+        WaitUntil(() => StatusText.Text!.Contains("Laci tidak terbuka") || StatusText.Text!.Contains("Laci dibuka."));
+
+        Assert.That(StatusText.Text, Does.Contain("Laci tidak terbuka: port printer tidak ditemukan"));
+        Assert.That(StatusText.Text, Does.Not.Contain("Laci dibuka."));
+    }
+
+    [AvaloniaTest]
+    public void F11_WithNoPrinterChosen_SaysTheDrawerCannotOpen()
+    {
+        OpenSaleScreen(withShift: true);
+
+        Press(Key.F11);
+        Pump();
+
+        Assert.That(StatusText.Text, Is.EqualTo("Printer belum diatur: laci tidak bisa dibuka."));
+    }
+
+    [AvaloniaTest]
+    public void NoPrinterChosen_FooterSaysSo_NeverOnOrATick()
+    {
+        OpenSaleScreen(withShift: true);
+
+        WaitUntil(() => PrinterLine.Text!.Contains("belum diatur"));
+
+        Assert.That(PrinterLine.Text, Does.Contain("Printer belum diatur"));
+        Assert.That(PrinterLine.Text, Does.Not.Contain("ON").And.Not.Contain("✓"));
     }
 
     [AvaloniaTest]
@@ -481,7 +769,7 @@ public class SaleFlowTests
 
     private static void InsertProduct(string code, string name)
     {
-        new ProductRepository(DbConnection.GetConnection()).Insert(new Product
+        new ProductRepository(DbConnection.GetConnection()).InsertFromSystem(new Product
         {
             ProductCode = code, Name = name, Price = 500000, CostPrice = 400000, Status = "A",
         });
