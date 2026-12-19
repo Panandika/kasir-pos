@@ -266,7 +266,10 @@ because it can no longer tell "off on purpose" from "dead").
   The print drain does: both places that close the till (the `ShutdownRequested` handler in
   `App.axaml.cs` and `ShellWindow.OnClosed`) call `ExitWait.RunOnce()`, which runs the print drain
   and the closing signal together under one 3.5 second bound, once per closing (a second
-  call within 30 seconds does not wait again); `RequestStop()` comes after it in both places.
+  call within 30 seconds does not wait again). `RequestStop()` comes after it in
+  `ShellWindow.OnClosed` only: the uploader cannot be started again once stopped, so it is
+  stopped only where the window is really gone, never on a shutdown request alone. A slow
+  closing writes one line to the crash log naming the slow side (printer or closing signal).
 - **Never in the way.** Own loop, own SQLite connection per beat (read-only, a
   2 second lock wait, no durability setting: it only reads), own Postgres connection
   with 8 second limits; a beat that fails or hangs is cut and the next one comes a

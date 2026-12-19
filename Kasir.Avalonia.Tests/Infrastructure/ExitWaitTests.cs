@@ -90,15 +90,68 @@ public class ExitWaitTests
         Assert.That(ExitWait.Bound, Is.EqualTo(TimeSpan.FromMilliseconds(3500)));
     }
 
+    private static (int print, int close) Count(long at, out bool waited)
+    {
+        int print = 0, close = 0;
+        waited = ExitWait.RunOnce(() => Interlocked.Increment(ref print), () => Interlocked.Increment(ref close), Long, () => at);
+        return (print, close);
+    }
+
     [Test]
     public void TheSecondCaller_DoesNotWaitAgain()
     {
-        // Both exit paths call RunOnce. Nothing is printing and no uploader runs in tests, so the
-        // first call is quick; what matters is that the guard is taken and a later call returns
-        // without starting the waits again.
-        ExitWait.RunOnce();
-        var clock = Stopwatch.StartNew();
-        for (var i = 0; i < 1000; i++) ExitWait.RunOnce();
-        Assert.That(clock.ElapsedMilliseconds, Is.LessThan(1000), "1000 later calls start no waits");
+        // Both exit paths call RunOnce, moments apart.
+        Assert.That(Count(1_000, out var first), Is.EqualTo((1, 1)));
+        Assert.That(first, Is.True);
+        Assert.That(Count(1_001, out var second), Is.EqualTo((0, 0)), "the waits must not start again");
+        Assert.That(second, Is.False);
+        Assert.That(Count(1_000 + ExitWait.OnceWindowTicks - 1, out _), Is.EqualTo((0, 0)), "still inside the window");
+    }
+
+    [Test]
+    public void ALaterClosing_WaitsAgain_OnceTheWindowHasPassed()
+    {
+        Assert.That(Count(1_000, out _), Is.EqualTo((1, 1)));
+        Assert.That(Count(1_000 + ExitWait.OnceWindowTicks, out var later), Is.EqualTo((1, 1)));
+        Assert.That(later, Is.True);
+    }
+
+    [Test]
+    public void AfterAReset_TheNextCallWaits()
+    {
+        Assert.That(Count(1_000, out _), Is.EqualTo((1, 1)));
+        ExitWait.ResetForTests();
+        Assert.That(Count(1_001, out var again), Is.EqualTo((1, 1)));
+        Assert.That(again, Is.True);
+    }
+
+    [Test]
+    public void AClockReadingOfZero_StillCountsAsARun()
+    {
+        Assert.That(Count(0, out var first), Is.EqualTo((1, 1)));
+        Assert.That(first, Is.True);
+        Assert.That(Count(5, out var second), Is.EqualTo((0, 0)));
+        Assert.That(second, Is.False);
+    }
+
+    [Test]
+    public void Run_SaysWhetherBothFinishedInTime()
+    {
+        Assert.That(ExitWait.Run(() => { }, () => { }, Long), Is.True);
+
+        using var release = new ManualResetEventSlim(false);
+        using var left = new CountdownEvent(1);
+        try
+        {
+            Assert.That(ExitWait.Run(
+                () => { try { release.Wait(TimeSpan.FromSeconds(30)); } finally { left.Signal(); } },
+                () => { },
+                TimeSpan.FromMilliseconds(200)), Is.False);
+        }
+        finally
+        {
+            release.Set();
+            left.Wait(Long);
+        }
     }
 }

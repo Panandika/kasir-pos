@@ -1,42 +1,86 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Kasir.Hardware;
+using Kasir.Utils;
 
 namespace Kasir.Avalonia.Infrastructure;
 
 /// <summary>
 /// What the till waits for while closing: a receipt still going to the printer, and telling the
 /// website this is a normal close. The two run side by side under one bound, so closing takes
-/// about 3.5 seconds at the very worst, not one wait after the other. Never throws.
-/// Both places that close the till call <see cref="RunOnce"/> (the ShutdownRequested handler and
-/// ShellWindow.OnClosed); only the first call of a closing waits, so a printer that is still stuck is not
-/// waited for a second time.
+/// about 3.5 seconds at the very worst (plus one log line when something was slow), not one wait
+/// after the other. Never throws.
+/// Both places that close the till call <see cref="RunOnce()"/> (the ShutdownRequested handler and
+/// ShellWindow.OnClosed), one after the other on the UI thread; only the first call of a closing
+/// waits, so a printer that is still stuck is not waited for a second time.
 /// </summary>
 public static class ExitWait
 {
     public static readonly TimeSpan Bound = TimeSpan.FromMilliseconds(3500);
     private static readonly TimeSpan PrintDrain = TimeSpan.FromSeconds(3);
-    // A closing that was called off (a Windows shutdown the user cancelled) must not use up the
-    // wait for the real exit later: the first call counts for this long, then a new one may wait.
-    private static readonly long OnceWindowTicks = System.Diagnostics.Stopwatch.Frequency * 30;
+    private const long CloseSlowMs = 3000;   // the closing signal's own limit
+
+    // The first call counts for this long; after that a new closing may wait again (a closing
+    // that did not end the program must not use up the wait of the real exit later).
+    public static readonly long OnceWindowTicks = Stopwatch.Frequency * 30;
     private static long _lastRunAt;   // Stopwatch timestamp of the last wait; 0 = none yet
 
     /// <summary>Waits once per closing of the program; a second call soon after returns at once.</summary>
     public static void RunOnce()
     {
-        var now = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (now == 0) now = 1;
+        // 0 = did not finish in time, 1 = printer idle, 2 = a receipt was still going out.
+        int print = 0;
+        long closeMs = -1;   // -1 = did not finish in time
+        bool all = false;
+        var waited = RunOnce(
+            () => Volatile.Write(ref print, PrintQueue.Current.WaitForIdle(PrintDrain) ? 1 : 2),
+            () =>
+            {
+                var took = Stopwatch.StartNew();
+                CloudUploadService.ReportCleanClose();
+                Volatile.Write(ref closeMs, took.ElapsedMilliseconds);
+            },
+            Bound, Stopwatch.GetTimestamp, r => all = r);
+        if (!waited) return;
+
+        // A slow close reported from the store: this says which side ran out of time.
+        try
+        {
+            int p = Volatile.Read(ref print);
+            long c = Volatile.Read(ref closeMs);
+            bool printLate = p != 1, closeLate = c < 0 || c >= CloseSlowMs;
+            if (all && !printLate && !closeLate) return;
+            CrashLog.WriteMessage("Exit", "Closing was slow. Printer: "
+                + (p == 1 ? "idle" : p == 2 ? "a receipt was still going out after 3 s" : "no answer in time")
+                + ". Closing signal: "
+                + (c < 0 ? "no answer in time" : c >= CloseSlowMs ? "gave up after " + c + " ms" : "sent in " + c + " ms") + ".");
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// The guard on its own, with the clock and the two waits handed in. Returns true when this
+    /// call did the waiting, false when an earlier call inside the window already had.
+    /// </summary>
+    public static bool RunOnce(Action printDrain, Action cleanClose, TimeSpan bound, Func<long> clock, Action<bool>? finishedInTime = null)
+    {
+        var now = clock();
+        if (now == 0) now = 1;   // 0 means "never ran"
         var last = Interlocked.Read(ref _lastRunAt);
-        if (last != 0 && now - last < OnceWindowTicks) return;
-        if (Interlocked.CompareExchange(ref _lastRunAt, now, last) != last) return;
-        Run(() => PrintQueue.Current.WaitForIdle(PrintDrain), CloudUploadService.ReportCleanClose, Bound);
+        if (last != 0 && now - last < OnceWindowTicks) return false;
+        if (Interlocked.CompareExchange(ref _lastRunAt, now, last) != last) return false;
+        var inTime = Run(printDrain, cleanClose, bound);
+        finishedInTime?.Invoke(inTime);
+        return true;
     }
 
     /// <summary>Tests close several windows in one process: each needs its own wait.</summary>
     public static void ResetForTests() => Interlocked.Exchange(ref _lastRunAt, 0);
 
-    public static void Run(Action printDrain, Action cleanClose, TimeSpan bound)
+    /// <summary>Runs the two waits side by side; true when both finished inside the bound.</summary>
+    public static bool Run(Action printDrain, Action cleanClose, TimeSpan bound)
     {
         try
         {
@@ -47,18 +91,8 @@ public static class ExitWait
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             var close = Task.Factory.StartNew(() => { try { cleanClose(); } catch { } },
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            if (!Task.WaitAll(new[] { print, close }, bound))
-            {
-                // A slow close reported from the store: this says which side ran out of time.
-                try
-                {
-                    Kasir.Utils.CrashLog.WriteMessage("Exit",
-                        "Closing stopped waiting after " + (int)bound.TotalMilliseconds + " ms. Printer done: "
-                        + print.IsCompleted + ", closing signal done: " + close.IsCompleted + ".");
-                }
-                catch { }
-            }
+            return Task.WaitAll(new[] { print, close }, bound);
         }
-        catch { }
+        catch { return false; }
     }
 }
