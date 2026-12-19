@@ -75,17 +75,31 @@ jobs:
         dotnet-version: '10.x'
 
     - name: Run the Postgres-backed CloudSync tests
-      run: dotnet test Kasir.CloudSync.Tests/Kasir.CloudSync.Tests.csproj -c Release --filter "FullyQualifiedName~Step0SafetyPostgresTests|FullyQualifiedName~WatermarkPusherPostgresTests|FullyQualifiedName~PullServicePostgresTests|FullyQualifiedName~SnapshotBuilderPostgresTests|FullyQualifiedName~Step1UploadCorePostgresTests|FullyQualifiedName~InitialLoaderPostgresTests" --logger "trx;LogFileName=postgres-tests.trx" --results-directory TestResults
+      run: dotnet test Kasir.CloudSync.Tests/Kasir.CloudSync.Tests.csproj -c Release --filter "FullyQualifiedName~Step0SafetyPostgresTests|FullyQualifiedName~WatermarkPusherPostgresTests|FullyQualifiedName~PullServicePostgresTests|FullyQualifiedName~SnapshotBuilderPostgresTests|FullyQualifiedName~Step1UploadCorePostgresTests|FullyQualifiedName~Step4AlivePostgresTests|FullyQualifiedName~InitialLoaderPostgresTests" --logger "trx;LogFileName=postgres-tests.trx" --results-directory TestResults
 
     # A filter that matches nothing (a renamed fixture) or fixtures that skip themselves
     # still make `dotnet test` exit 0. Require this many tests to have PASSED. Raise the
     # number when Postgres tests are added; never lower it to hide a skip.
     - name: Fail if too few Postgres tests passed
       run: |
-        MIN_PASSED=47
+        MIN_PASSED=65
         passed=$(grep -o 'outcome="Passed"' TestResults/postgres-tests.trx | wc -l)
         echo "Postgres tests passed: $passed (minimum $MIN_PASSED)"
         if [ "$passed" -lt "$MIN_PASSED" ]; then
           echo "::error::Only $passed Postgres tests passed, expected at least $MIN_PASSED. Did the filter match nothing, or did the fixtures skip?"
+          exit 1
+        fi
+
+    # The POS copy of migration 0094 must be the one the dashboard holds. These checks need no
+    # database, and they cannot join the filter above (a plain test in an OR filter makes the
+    # runner leave out the explicit Postgres fixtures), so they run on their own.
+    - name: Check the till_heartbeat fixture still matches the dashboard fingerprint
+      run: |
+        MIN_PASSED=2
+        dotnet test Kasir.CloudSync.Tests/Kasir.CloudSync.Tests.csproj -c Release --filter "FullyQualifiedName~TillHeartbeatFixtureTests" --logger "trx;LogFileName=fixture-tests.trx" --results-directory TestResults
+        passed=$(grep -o 'outcome="Passed"' TestResults/fixture-tests.trx | wc -l)
+        echo "Fixture tests passed: $passed (minimum $MIN_PASSED)"
+        if [ "$passed" -lt "$MIN_PASSED" ]; then
+          echo "::error::Only $passed fixture tests passed, expected at least $MIN_PASSED. Was the fixture test class renamed?"
           exit 1
         fi

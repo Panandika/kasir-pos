@@ -293,6 +293,8 @@ public partial class ShellWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         try { _shellCts.Cancel(); } catch { }
+        // First tell the website this is a normal close (a few seconds at most), then stop the uploader.
+        CloudUploadService.ReportCleanClose();
         CloudUploadService.RequestStop();
         // A receipt still going to the printer gets a few seconds to finish; after that the
         // program exits anyway, whatever the printer is doing.

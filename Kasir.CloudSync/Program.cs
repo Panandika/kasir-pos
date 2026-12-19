@@ -284,22 +284,27 @@ namespace Kasir.CloudSync
         {
             try
             {
-                var c = Kasir.Security.CloudSyncCredentialStore.TryLoad();
-                if (c == null) return "";
-                var host = c.Host ?? "";
-                var db = c.Database ?? "";
-                var user = c.Username ?? "";
-                var pwd = c.Password ?? "";
-                var port = c.Port;
-                if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(db)
-                    || string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(pwd))
-                    return "";
-                return $"Host={host};Port={port};Database={db};Username={user};Password={pwd};SslMode=Require";
+                return ConnectionFromCreds(Kasir.Security.CloudSyncCredentialStore.TryLoad());
             }
             catch
             {
                 return "";
             }
+        }
+
+        // "" when there are no credentials or a field is empty.
+        internal static string ConnectionFromCreds(Kasir.Security.CloudSyncCreds c)
+        {
+            if (c == null) return "";
+            var host = c.Host ?? "";
+            var db = c.Database ?? "";
+            var user = c.Username ?? "";
+            var pwd = c.Password ?? "";
+            var port = c.Port;
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(db)
+                || string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(pwd))
+                return "";
+            return $"Host={host};Port={port};Database={db};Username={user};Password={pwd};SslMode=Require";
         }
     }
 
@@ -333,6 +338,10 @@ namespace Kasir.CloudSync
         private readonly CloudCounterReconciler _reconciler;
         private bool _reconcileDue = true;
 
+        // One pass at a time: the loop's tick and DrainAsync (the last attempt before the till
+        // closes) share the worker's SQLite connection and its state, so they take turns.
+        private readonly SemaphoreSlim _tickGate = new SemaphoreSlim(1, 1);
+
         public CloudSyncWorker(
             ILogger<CloudSyncWorker> logger,
             IOptions<CloudSyncConfig> options,
@@ -361,7 +370,7 @@ namespace Kasir.CloudSync
             // ends cleanly, with a log line, once the switch is read as off.
             _switchLastKnown = RunsInsideThePos;
             await UploadLoop.RunAsync(
-                TickAsync,
+                GatedTickAsync,
                 () => _reconciler.LastErrorIsPermanent && !_reconciler.CoversCurrentRegister,
                 _cfg.PollIntervalSeconds,
                 _logger,
@@ -369,6 +378,46 @@ namespace Kasir.CloudSync
                 surviveTickException: RunsInsideThePos ? () => true : CloudUploadSwitchOn,
                 stopWhen: RunsInsideThePos ? SwitchWasTurnedOff : (Func<bool>)null).ConfigureAwait(false);
             _logger.LogInformation("CloudSync worker stopped cleanly");
+        }
+
+        private async Task<bool> GatedTickAsync(CancellationToken ct)
+        {
+            await _tickGate.WaitAsync(ct).ConfigureAwait(false);
+            try { return await TickAsync(ct).ConfigureAwait(false); }
+            finally { _tickGate.Release(); }
+        }
+
+        // One extra pass of the tick for the POS closing: waits for the pass in progress (if any),
+        // then runs one of its own, both only as long as the token allows. True = every step of that
+        // pass succeeded. Never throws: a cancelled or failing pass is "false", and whatever it left
+        // unsent is sent from the next start (every step is re-sendable).
+        internal async Task<bool> DrainAsync(CancellationToken ct)
+        {
+            try
+            {
+                await _tickGate.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            try
+            {
+                return await TickAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "The last upload pass before closing failed");
+                return false;
+            }
+            finally
+            {
+                _tickGate.Release();
+            }
         }
 
         // True when this worker runs inside the POS (CloudUploadHost sets it before the start;

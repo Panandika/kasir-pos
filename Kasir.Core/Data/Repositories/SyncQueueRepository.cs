@@ -255,6 +255,43 @@ namespace Kasir.Data.Repositories
                 parameters.ToArray());
         }
 
+        // The sales rows the uploader will not send as they are: refused by the upload guard
+        // (JournalConflictMarker) or another register's receipt (ForeignRegisterMarker). Everything
+        // else with cloud_synced = 0 is "waiting": it will be sent, or retried until it is.
+        private const string NotWaitingFilter =
+            " AND NOT (table_name = 'sales' AND (COALESCE(last_error, '') LIKE @conflictMark OR COALESCE(last_error, '') LIKE @foreignMark))";
+
+        private static SqliteParameter[] WithMarks(List<SqliteParameter> parameters)
+        {
+            parameters.Add(SqlHelper.Param("@conflictMark", JournalConflictMarker + "%"));
+            parameters.Add(SqlHelper.Param("@foreignMark", ForeignRegisterMarker + "%"));
+            return parameters.ToArray();
+        }
+
+        // Rows the uploader is going to send: CountCloudUnsent without the rows it refuses or will
+        // not send (CountCloudJournalConflicts, CountCloudForeignRegister count those). A row that
+        // can never go out must not make the till look busy, or stuck.
+        public long CountCloudWaiting(IReadOnlyCollection<string> tables)
+        {
+            var parameters = new List<SqliteParameter>();
+            string tableFilter = TableFilter(tables, parameters);
+            return SqlHelper.ExecuteScalar<long>(_db,
+                "SELECT COUNT(*) FROM sync_queue WHERE cloud_synced = 0" + tableFilter + NotWaitingFilter,
+                WithMarks(parameters));
+        }
+
+        // The id of the longest-waiting row CountCloudWaiting counts (0 = none). It is only an
+        // identity, not a time: two looks that return the same non-zero id mean the same row has
+        // been waiting the whole while, whatever any clock says.
+        public long GetOldestCloudWaitingId(IReadOnlyCollection<string> tables)
+        {
+            var parameters = new List<SqliteParameter>();
+            string tableFilter = TableFilter(tables, parameters);
+            return SqlHelper.ExecuteScalar<long>(_db,
+                "SELECT COALESCE(MIN(id), 0) FROM sync_queue WHERE cloud_synced = 0" + tableFilter + NotWaitingFilter,
+                WithMarks(parameters));
+        }
+
         // Sales currently refused by the upload guard (distinct journal_no still unsent).
         public int CountCloudJournalConflicts()
         {
@@ -262,6 +299,16 @@ namespace Kasir.Data.Repositories
                 @"SELECT COUNT(DISTINCT record_key) FROM sync_queue
                   WHERE table_name = 'sales' AND cloud_synced = 0 AND last_error LIKE @conflict",
                 SqlHelper.Param("@conflict", JournalConflictMarker + "%"));
+        }
+
+        // Till receipts for another register number still unsent (distinct journal_no), see
+        // MarkCloudForeignRegister.
+        public int CountCloudForeignRegister()
+        {
+            return SqlHelper.ExecuteScalar<int>(_db,
+                @"SELECT COUNT(DISTINCT record_key) FROM sync_queue
+                  WHERE table_name = 'sales' AND cloud_synced = 0 AND last_error LIKE @foreign",
+                SqlHelper.Param("@foreign", ForeignRegisterMarker + "%"));
         }
 
         public long GetMaxId()

@@ -278,6 +278,127 @@ namespace Kasir.CloudSync.Tests.Worker
                 new CountingPull(), _reconciler) { RunsInsideThePos = insideThePos };
         }
 
+        // ---------------- the last upload attempt before the till closes ----------------
+
+        // Ticks of this worker park until released, and count how many run at once.
+        private sealed class ParkedTickWorker : CloudSyncWorker
+        {
+            private int _running;
+            public int MaxAtOnce;
+            public int Started;
+            public int Finished;
+            public bool Throw;
+            public readonly SemaphoreSlim Release = new SemaphoreSlim(0);
+            public ParkedTickWorker(ILogger<CloudSyncWorker> log, IOptions<CloudSyncConfig> options,
+                OutboxRouter router, WatermarkPusher pusher, IPullService pull, CloudCounterReconciler reconciler)
+                : base(log, options, router, pusher, pull, reconciler) { }
+
+            internal override async Task<bool> TickAsync(CancellationToken ct)
+            {
+                int now = Interlocked.Increment(ref _running);
+                int seen;
+                while ((seen = Volatile.Read(ref MaxAtOnce)) < now && Interlocked.CompareExchange(ref MaxAtOnce, now, seen) != seen) { }
+                Interlocked.Increment(ref Started);
+                try
+                {
+                    await Release.WaitAsync(ct);
+                    if (Throw) throw new InvalidOperationException("tick blew up");
+                    return true;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _running);
+                    Interlocked.Increment(ref Finished);
+                }
+            }
+        }
+
+        private ParkedTickWorker ParkedWorker()
+        {
+            var cfg = new CloudSyncConfig { PollIntervalSeconds = 1 };
+            var router = new OutboxRouter(_db, new SyncQueueRepository(_db), _sink, NullLogger<OutboxRouter>.Instance, cfg.OutboxTableList());
+            var pusher = new WatermarkPusher(_db, _sink, NullLogger<WatermarkPusher>.Instance);
+            _reconciler = new CloudCounterReconciler(_db, _counterSource, NullLogger<CloudCounterReconciler>.Instance);
+            return new ParkedTickWorker(NullLogger<CloudSyncWorker>.Instance, Options.Create(cfg), router, pusher,
+                new CountingPull(), _reconciler) { RunsInsideThePos = true };
+        }
+
+        [Test]
+        public async Task DrainAsync_RunsOnePass_AndUploadsWhatIsWaiting()
+        {
+            new ConfigRepository(_db).Set("sync_enabled", "false");
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            SeedProduct("P001");
+            var sale = MakeSale("P001", 2);
+            var worker = Worker(new CountingPull());
+
+            bool ok = await worker.DrainAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
+
+            ok.Should().BeTrue();
+            _sink.Table("sales").Keys.Should().Contain(sale.JournalNo);
+        }
+
+        [Test]
+        public async Task DrainAsync_NeverRunsAtTheSameTimeAsTheLoopsOwnTick_AndWaitsForItWithinItsToken()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            var worker = ParkedWorker();
+            await worker.StartAsync(CancellationToken.None);
+            (await WaitFor(() => worker.Started >= 1)).Should().BeTrue("the loop's tick is running");
+
+            using var shortToken = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+            bool ok = await worker.DrainAsync(shortToken.Token).WaitAsync(TimeSpan.FromSeconds(15));
+
+            ok.Should().BeFalse("the loop's tick holds the pass and did not end within the attempt's time");
+            worker.Started.Should().Be(1, "the attempt did not start a second tick beside the first");
+            worker.MaxAtOnce.Should().Be(1);
+            worker.Release.Release(10);
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        [Test]
+        public async Task DrainAsync_RunsItsPassAfterTheLoopsTickEnds_WhenItsTokenAllows()
+        {
+            new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
+            var worker = ParkedWorker();
+            await worker.StartAsync(CancellationToken.None);
+            (await WaitFor(() => worker.Started >= 1)).Should().BeTrue();
+
+            var drain = worker.DrainAsync(CancellationToken.None);
+            await Task.Delay(200);
+            drain.IsCompleted.Should().BeFalse("it waits for the pass in progress");
+            worker.Release.Release(10);
+
+            (await drain.WaitAsync(TimeSpan.FromSeconds(15))).Should().BeTrue();
+            worker.MaxAtOnce.Should().Be(1, "passes never overlap");
+            await worker.StopAsync(CancellationToken.None);
+        }
+
+        [Test]
+        public async Task DrainAsync_NeverThrows_WhenThePassThrows()
+        {
+            var worker = ParkedWorker();
+            worker.Throw = true;
+            worker.Release.Release(10);
+
+            bool ok = await worker.DrainAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
+
+            ok.Should().BeFalse();
+        }
+
+        [Test]
+        public async Task DrainAsync_CancelledMidPass_ReturnsFalse_WithoutThrowing()
+        {
+            var worker = ParkedWorker();
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+            bool ok = await worker.DrainAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(15));
+
+            ok.Should().BeFalse();
+            worker.Started.Should().Be(1);
+            worker.Finished.Should().Be(1, "the pass was stopped, not left running");
+        }
+
         private static async Task<bool> WaitFor(Func<bool> condition, int seconds = 15)
         {
             var until = DateTime.UtcNow.AddSeconds(seconds);

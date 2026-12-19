@@ -166,7 +166,9 @@ host reads it at start and, once running, only to notice it was turned off.
   beyond its timeout) the last known value is kept, one warning is logged, and
   the uploader carries on.
 - Closing the POS only signals the uploader to stop; it does not wait for it,
-  and the process may end first. That is safe: a sale is one cloud transaction
+  and the process may end first (the one thing closing does wait for, at most 3
+  seconds, is one last upload attempt and then the clean-close beat of the alive
+  signal, below). That is safe: a sale is one cloud transaction
   (all of it or none of it), the local "sent" mark is written only after the
   cloud committed, and a sale that was committed but not marked is simply sent
   again and changes nothing. Nothing is lost or doubled by a kill.
@@ -175,6 +177,186 @@ host reads it at start and, once running, only to notice it was turned off.
   moved leaves it alone) but wasteful.
 - If `data/kasir.db` is replaced while the app runs (cloud import), restart the
   app so the uploader reopens the new file.
+
+### Alive signal (cutover step 4)
+
+With the switch on, the in-app uploader also tells the website once a minute that
+the till is alive, so the dashboard can raise a banner when it is not. It is
+the same switch: off sends nothing, and turning it off while the app runs ends
+the signal too (the dashboard then shows red 30 minutes later until midnight,
+because it can no longer tell "off on purpose" from "dead").
+
+- **What is sent** (one call to the website's `till_heartbeat_report()`, dashboard
+  migration 0094): the register number as two digits (`01`), whether it is the
+  test till (register 99 under any spelling), one random id per run of the app and
+  a beat counter, whether this is the closing beat, how many things are unsent
+  (sales in the queue plus stock lines behind the push watermarks), whether the
+  oldest unsent item is waiting or just going out (below), how many refused ids
+  are unresolved (refused sales plus the remembered stock-line, website-range and
+  shift conflicts), the till's own clock, and the app version. The till sends
+  **no** "last seen" time: the website stamps every time itself, and uses the
+  till's clock only to show how far it is off. The call answers `accepted`,
+  `ignored_old_seq` (the website already holds a beat of this run with the same or a
+  higher number) or `ignored_other_session` (see "Two copies reporting for one register"); the
+  till logs the first ignored beat of a streak, a reminder every 30 beats and when the
+  reason changes, and the recovery once.
+- **Waiting, or just going out.** "Unsent for 30 minutes" is red only when the same
+  item has been waiting all that time, never merely because something was unsent at
+  every look of a busy half hour. At each beat the till looks, for each of four
+  kinds of item, at the id of the oldest one still waiting: sales (the lowest
+  waiting `sync_queue` id), and the stock lines of the three push passes (the lowest
+  `stock_movements` id above that pass's watermark). Sales go up in id order, one
+  sale per cloud transaction, marked sent only after it committed. Each stock
+  pass pushes in id order and a failed push stops at the line that failed, so a
+  line that cannot go up stays the oldest of its pass. The beat says "stuck" when
+  the oldest id of any kind is the same, and not zero, as at the previous beat; a
+  beat with nothing unsent says "not stuck". The first beat of a run has nothing to
+  compare with and says "cannot tell" (NULL), like a beat whose count could not be
+  read. No clock is involved, so a wrong till clock cannot change the answer. The
+  website restarts its 30 minutes whenever a beat says "not stuck" and keeps them
+  when it says "stuck" or "cannot tell": **restarting the program never resets how
+  long something has been stuck.**
+- **A restart does not reset the stuck clock, and does not flash red either.** Items
+  left over from the evening go out in the first minute of the next morning's run
+  (that is normal), so the banner raises no "unsent" in the first 2 minutes of a
+  run. Items that are really stuck turn red again 2 minutes after the start, with
+  their true "since" (last night, say). A program that crashes and starts again
+  within 5 minutes of its last beat (no clean close) continues the same stretch,
+  so a crash loop cannot keep the banner green by restarting. A start after a clean
+  close (an update, a normal evening) is a new run with its own 2 minutes.
+- **Rows the till will never send as they are are not "waiting".** A sale refused by
+  the upload guard (the cloud holds a different sale under that receipt number,
+  `last_error` starting `journal_conflict`) and a till receipt for another register
+  number (`foreign_register`) stay in the queue by design (neither is uploaded nor
+  dropped), but a person has to act on them, not the internet. Both are left out of
+  the unsent count and of the oldest-waiting id, and are reported through the
+  "cannot be sent" line instead: each distinct receipt counts once, and the
+  banner's advice is "do not reset or re-pair the till, call the system operator".
+  Only the alive signal changes: the app's own status and the health heartbeat
+  (`CountCloudUnsent`) still count every row that has not been uploaded.
+- **A count that cannot be read** is sent as unknown, never as 0, and the first
+  failure of each count is logged once (with its recovery). The website keeps the
+  last value it has and records since when it does not know; a running till whose
+  unsent count has been unreadable for 30 minutes shows an amber "cannot be read"
+  notice instead of staying green. A clean close does not hide it: a till that
+  closed after 30 minutes or more of an unreadable count stays amber ("closed, but
+  the count could not be read since ...", advice: switch it on again) until
+  midnight or until the count can be read; a count that failed only at the
+  closing beat itself raises nothing.
+- **Clean close.** Closing the POS normally, `desktop.Shutdown()` (the updater) or
+  Windows shutting down / logging off does, in this order and all inside one
+  bound of 3 seconds: read what is unsent; if anything is, one last upload pass of
+  the uploader (it never overlaps the uploader's own pass and is cut at about two
+  fifths of the time that is left); read the counts again; send the closing beat
+  with everything that is left of the bound. It never blocks beyond the bound and
+  never throws; killing the process or pulling the plug sends nothing, which is
+  exactly how the website tells a dead till from a closed one. If the internet is
+  down at the moment of closing the beat is lost and the dashboard shows red until
+  midnight; that is a true warning of a till that went quiet, not a bug. What is
+  left unsent after a clean close stays red overnight ("sent when the till is
+  switched on with internet"); the next morning's run keeps the true "since" and
+  goes red again 2 minutes after it starts if the items are still stuck.
+- **A shutdown that did not happen.** If the process is still running two minutes
+  after a closing beat (something cancelled the shutdown), the signal carries on,
+  and its next beat reopens the day on the website.
+- **Exit time.** Closing waits for the signal at most 3 seconds, plus up to half a
+  second of slack for the thread that waits, so 3.5 seconds at the very worst and
+  well under a second with a working link. Any other wait the closing window adds
+  (a print drain, say) must run beside it, not after it.
+  **Merging step 2 (the print drain):** in BOTH places that close the till, the
+  `ShutdownRequested` handler (`App.axaml.cs`) and `ShellWindow.OnClosed`, (1) start the
+  print drain and `CloudUploadService.ReportCleanClose()` together, each on its own
+  task; (2) wait for the two with ONE `Task.WaitAll(new[] { print, close }, 3500 ms)` on
+  the UI thread, not one after the other; (3) call `RequestStop()` only after that
+  wait, never before it. Exit then stays at about 3.5 seconds at the very worst, not
+  3.5 plus the length of the print drain.
+- **Never in the way.** Own loop, own SQLite connection per beat (read-only, a
+  2 second lock wait, no durability setting: it only reads), own Postgres connection
+  with 8 second limits; a beat that fails or hangs is cut and the next one comes a
+  minute later. The first failure of a streak and the recovery are logged
+  (`logs/cloud-upload.log`), a long streak every 30th beat. A `register_id` that is
+  empty or not usable is logged with its value, once, and the signal starts by
+  itself when it is fixed. A missing `register_id` is register 01, as for the
+  uploads. If starting the uploader fails (a locked database at boot, credentials
+  that cannot be read yet) it is tried again after 10 s, 30 s, 1, 2 and then every 5
+  minutes, and the same failure is written to the log once, not at every try (a
+  different reason is written again); "off", "no cloud credentials" and a
+  configuration error are answers, not failures, and are not retried.
+- **One copy of the program per data folder (the single-instance guard).** A second
+  start on the same `data/kasir.db` shows a message box and exits: "Program kasir sudah
+  terbuka. Kalau jendelanya tidak terlihat, tunggu 10 detik lalu buka lagi. Kalau
+  tetap begini, matikan lalu nyalakan ulang komputer." It waits up to 6 seconds first,
+  for a copy that is still closing, so a double-click shows nothing for those 6
+  seconds. The guard is a lock file under `%LocalAppData%\Kasir\locks`, one per
+  database path, held while the program runs; Windows lets go of it however the
+  program ends, so nothing is ever left locked after a crash or a power cut. A second
+  install in another folder (the office test till, for instance) has its own data
+  folder and runs beside it. If the guard cannot be made at all (no rights, no
+  folder) the program starts without it. A first copy that is hung with no window
+  keeps the lock until it is ended (Task Manager, or restarting the PC), which is why
+  the message says what to do. The guard is independent of the alive signal: it is
+  live as soon as this version is installed, whatever `cloud_upload_enabled` says.
+- **Two copies reporting for one register (the website's rule).** Should two copies
+  report for one register (a second copy of the program, a copy of the database on
+  another PC), the website keeps the newest run's beats and ignores the other's for
+  as long as the newest one is alive, and the till logs "the website ignored a beat
+  of register ...: another run of the program is reporting for it" (once, then a
+  reminder with the count every 30 beats, about every half hour, for as long as it
+  goes on).
+  When the newest run stops for more than 2 minutes, the other run's next beat takes
+  the row, so a till that is really running is never locked out for the day. A run
+  that really is old and silent cannot take over a live one.
+- **Keep the till awake.** The signal needs the till PC running. Set its power plan
+  to never sleep and never turn the disks off (Control Panel > Power Options >
+  Change plan settings > "Put the computer to sleep" = Never). A sleeping till
+  looks exactly like a dead one; the website goes red 30 minutes after it fell asleep
+  (and amber "has not reported since ..." if nothing has come in for three store days:
+  today, yesterday and the day before; one closed day, a Sunday or a holiday, shows
+  nothing the next morning, two closed days do).
+- **Database role.** The role the till connects as needs `EXECUTE` on
+  `public.till_heartbeat_report(text, boolean, text, bigint, boolean, integer,
+  boolean, integer, timestamptz, text)` (migration 0094 grants it to
+  `service_role`). If it is refused (SQLSTATE 42501) or the function does not exist
+  (42883, migration 0094 not applied) the log says which; sales and uploads are not
+  affected. The website cannot tell that from a till that never started, so it shows
+  the amber "the till has never reported" notice (only while the legacy sync is off
+  and no till has reported for three store days).
+- **A register that is retired for good** (a real one, not the test register 99):
+  unsent and refused data are never hidden by the passing of days, so a retired
+  register whose last report still carried some stays red until its row is removed.
+  Remove it, in the website's SQL editor:
+  `delete from public.till_heartbeat where register_id = '02';` (with the register
+  number in place of `02`). A till that reports again simply makes a new row.
+- **Not detected.** A till whose screen is frozen but whose background threads still
+  run keeps reporting "alive": the signal says the process is running, not that a
+  person can sell. A hung sale screen shows as the till going quiet only when the
+  process stops too.
+- **Deploying.** Order matters:
+  1. Apply dashboard migration 0094 first (check that the `migrate` job of the
+     dashboard repository is green, or apply it by hand).
+  2. Only then let the website with the banner go live (the merge to `main` deploys it).
+     If the website is live before 0094, every page shows the amber "Status kasir tidak
+     bisa dibaca", before and after cutover, because the banner's view does not exist
+     yet; it clears by itself once 0094 is applied.
+  3. Then the POS version that sends the signal.
+  If migration 0095 (another change) is merged too, apply 0094 first and regenerate
+  `src/types/supabase.ts` with the generator rather than merging the two by hand.
+- **What the fixture fingerprint protects, and what it does not.**
+  `Kasir.CloudSync.Tests/Health/till_heartbeat.fixture.sql` is the till repository's
+  copy of the table and the two functions of 0094 for its Postgres tests. The
+  dashboard test `till-heartbeat-sql.test.ts` and the POS test
+  `TillHeartbeatFixtureTests` (which runs in every plain test run) hold the same
+  fingerprint of those three statements. It protects: editing 0094's table or one of
+  the two functions in place on one side only, which fails a build until both copies
+  and both constants are updated together. It does NOT protect: the grants, row level
+  security, comments and the banner view of 0094; a later migration that replaces one
+  of the functions (0094 stays unchanged, so both fingerprints stay green: whoever
+  writes it must update the till's copy and both constants by hand); that 0094 was
+  applied to the live database; or that someone updated both constants without copying
+  the SQL. It is a reminder, not a contract test; the Postgres tests
+  (`Step4AlivePostgresTests`, in CI) are what prove the till's call against the SQL.
+- Not part of the signal yet: log rows and cost pushes (those features do not
+  exist yet), so they are not in the unsent count.
 
 ### What a sale upload does (switch on)
 
@@ -231,7 +413,8 @@ number are not uploaded either: their journals read `KLR-<old>-...`, which is
 not this till's number (see "Own journals only"); the worker logs a separate
 Warning that names them. They are kept unsent, not dropped, so **the unsent
 count stays above zero until the till is re-paired. That is intended**: it is
-the visible sign that sales are still waiting. To change a till's number,
+the visible sign that sales are still waiting. (The website's alive banner reports
+them as "cannot be sent", not as "unsent", see "Alive signal".) To change a till's number,
 re-pair it (cloud import with a new pair code).
 
 ### Register 99 (practice till)

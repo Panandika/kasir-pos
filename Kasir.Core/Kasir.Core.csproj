@@ -31,4 +31,7 @@
     <EmbeddedResource Include="Data\Schema.sql" />
     <EmbeddedResource Include="Data\Seeds\chart_of_accounts.sql" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kasir.Core.Tests" />
+  </ItemGroup>
 </Project>
