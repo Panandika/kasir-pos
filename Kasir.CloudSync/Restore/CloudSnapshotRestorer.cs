@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -6,8 +7,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Kasir.CloudSync.Pull;
 using Kasir.CloudSync.Snapshot;
 using Kasir.Data;
+using Kasir.Data.Repositories;
 using Microsoft.Data.Sqlite;
 
 namespace Kasir.CloudSync.Restore
@@ -405,7 +408,12 @@ namespace Kasir.CloudSync.Restore
             return sb.ToString();
         }
 
-        internal static void PrepareRestoredDatabase(string dbPath, string pairedRegisterId, RestoreSummary summary)
+        // The restore time is left in config for the pull service's price catch-up
+        // (PullService.PriceCatchUpPendingKey): the snapshot holds the website's prices as of when it
+        // was built, and a price edited on this till after the restore time is never overwritten by
+        // the catch-up. restoredAt is the local time, for tests.
+        internal static void PrepareRestoredDatabase(string dbPath, string pairedRegisterId, RestoreSummary summary,
+            DateTime? restoredAt = null)
         {
             try
             {
@@ -423,6 +431,10 @@ namespace Kasir.CloudSync.Restore
                 // The snapshot holds this register's sales and movements but no counters or
                 // push watermarks: raise them so nothing already pushed is reissued or re-sent.
                 RestoreSelfHeal.Apply(conn);
+
+                var config = new ConfigRepository(conn);
+                config.Set(PullService.PriceCatchUpPendingKey,
+                    (restoredAt ?? DateTime.Now).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
             }
             catch (Exception ex)
             {

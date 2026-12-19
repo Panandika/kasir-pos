@@ -108,6 +108,33 @@ namespace Kasir.CloudSync.Tests.Restore
             Scalar(conn, "SELECT value FROM config WHERE key = 'register_id'").Should().Be(expected);
         }
 
+        // The price catch-up (PullService) runs only on a till that was just restored: the restore leaves the
+        // restore time in config for it.
+        [Test]
+        public void A_restore_leaves_the_price_catch_up_marker_with_the_restore_time()
+        {
+            CloudSnapshotRestorer.PrepareRestoredDatabase(_db, "KLR-02", new CloudSnapshotRestorer.RestoreSummary(),
+                new DateTime(2026, 12, 21, 9, 30, 5));
+
+            using var conn = new SqliteConnection($"Data Source={_db};Pooling=False");
+            conn.Open();
+            Scalar(conn, "SELECT value FROM config WHERE key = 'price_catchup_pending'").Should().Be("2026-12-21 09:30:05");
+            Scalar(conn, "SELECT COUNT(*) FROM config WHERE key = 'price_catchup_built_at'").Should().Be(0L,
+                "the catch-up has no age bound any more, so the snapshot's built time is not kept");
+        }
+
+        [Test]
+        public void The_marker_defaults_to_the_time_of_the_restore()
+        {
+            CloudSnapshotRestorer.PrepareRestoredDatabase(_db, "KLR-02", new CloudSnapshotRestorer.RestoreSummary());
+
+            using var conn = new SqliteConnection($"Data Source={_db};Pooling=False");
+            conn.Open();
+            DateTime.TryParseExact((string)Scalar(conn, "SELECT value FROM config WHERE key = 'price_catchup_pending'"),
+                "yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _)
+                .Should().BeTrue("the catch-up needs the restore time to tell a later edit from the snapshot");
+        }
+
         [Test]
         public void Existing_users_are_kept_and_not_reseeded()
         {

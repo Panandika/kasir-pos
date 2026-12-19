@@ -45,6 +45,26 @@ namespace Kasir.CloudSync.Pull
     //                Applied BEFORE anything that depends on it: PullService takes every
     //                fetched NEW_PRODUCT first, and an OPNAME / PURCHASE / RETURN_OUT on an
     //                NP code waits (deferred) until that code's NEW_PRODUCT is applied here.
+    //   PRICE_CHANGE product_code; payload.price_level 0 (required: the selling price, products.price,
+    //                which PricingEngine uses for every sale that no quantity-break or customer tier
+    //                takes over; any other level is rejected so tiers can be added later without an
+    //                old till misreading them), payload.new_price (required, x100 whole rupiah, > 0,
+    //                at most Rp 100.000.000), payload.old_price (x100, info only); happened_at = the
+    //                change time in website (database) time, never the till's clock. Set on the price
+    //                page after the cutover date (dashboard 0095 set_product_price). Key
+    //                'PRICE_CHANGE:<code>:<yyyyMMddHHmmssffffff of happened_at, UTC>', one per change:
+    //                a change older than one already applied here for the same product is a no-op (never
+    //                puts an old price back); the price already held is a no-op too. Writes products.price
+    //                (changed_at = happened_at in store time) and one price_history row (old -> new, the
+    //                key in journal_no). Never on register 99. On an NP code it waits for the code's
+    //                NEW_PRODUCT like the stock requests. Rejected: non-stock codes, an unsupported level,
+    //                a price that is not a whole rupiah / > 0 / in range.
+    //                What the till reports back: an applied PRICE_CHANGE that wrote nothing says why in
+    //                applied_outcome ('superseded': a newer change was already applied here;
+    //                'same_price': the till already held that price), so the price page tells
+    //                them apart from a price that was set. A malformed payload (not JSON, a number that
+    //                is not an integer or does not fit 64 bits) is rejected like any other price it can
+    //                never apply.
     //   BARCODE_LINK no-op on the POS (barcodes were dropped, Migration_005); marked applied.
     //   PRODUCT_PACK product_code; payload.unit2 (pack unit, max 6, required) +
     //                payload.conversion1 (x100 stock units per pack, > 100, required),
@@ -55,6 +75,11 @@ namespace Kasir.CloudSync.Pull
     //                request older than one already applied here for the same product is
     //                a no-op (never puts an old pack back). On an NP code it waits for
     //                the code's NEW_PRODUCT like the stock requests.
+    //
+    // A request_kind this build does not know (a newer dashboard than till) is left pending as it
+    // is: not applied, not failed, not logged on every tick, and it never holds back the other
+    // requests of its product. The fetch lists the kinds this build knows first (see
+    // PostgresPosRequestSource.PendingSql), so a pile of them cannot starve the batch.
     //
     // OPNAME / PURCHASE / RETURN_OUT on a non-stock code (SalesService.IsNonStockItem:
     // 1/2/99, AL/AT/PR/PL/MY/LL; K1/K4; 44 is tracked stock since dashboard 0092) are rejected: nothing is written and the row
@@ -90,6 +115,17 @@ namespace Kasir.CloudSync.Pull
         public const string NewProduct = "NEW_PRODUCT";
         public const string BarcodeLink = "BARCODE_LINK";
         public const string ProductPack = "PRODUCT_PACK";
+        public const string PriceChange = "PRICE_CHANGE";
+
+        // Every kind this build applies (PosRequestApplier.Dispatch). Anything else is left pending.
+        public static readonly IReadOnlyList<string> All = new[]
+        {
+            Opname, Purchase, ReturnOut, VendorBill, ProductStatus, NewProduct, BarcodeLink, ProductPack, PriceChange
+        };
+
+        private static readonly HashSet<string> KnownKinds = new HashSet<string>(All, StringComparer.Ordinal);
+
+        public static bool IsKnown(string kind) => kind != null && KnownKinds.Contains(kind);
 
         // Tie-break inside one created_at (one dashboard RPC writes all its rows in one
         // transaction, so they share now()): a product must exist before stock moves on
@@ -101,6 +137,7 @@ namespace Kasir.CloudSync.Pull
                 case NewProduct: return 0;
                 case ProductStatus: return 1;
                 case ProductPack: return 1;
+                case PriceChange: return 1;
                 case BarcodeLink: return 2;
                 case Purchase: return 3;
                 case ReturnOut: return 4;
@@ -116,7 +153,7 @@ namespace Kasir.CloudSync.Pull
 
         // Kinds that need the product of a dashboard 'NP' code to be the dashboard's
         // own (its NEW_PRODUCT applied here) before they run.
-        public static bool NeedsDashboardProduct(string kind) => MovesStock(kind) || kind == ProductPack;
+        public static bool NeedsDashboardProduct(string kind) => MovesStock(kind) || kind == ProductPack || kind == PriceChange;
 
         // Dashboard-created product codes (reserved 'NP' prefix, D21 / dashboard 0074).
         public static bool IsDashboardProductCode(string code) => Kasir.Services.ProductService.IsDashboardProductCode(code);
@@ -125,11 +162,13 @@ namespace Kasir.CloudSync.Pull
         public static string NewProductKey(string code) => "NEW_PRODUCT:" + (code ?? "").Trim();
 
         // The order PullService applies a fetched batch in (and the SQL ORDER BY).
-        // NEW_PRODUCT first (it depends on nothing, and stock requests on its code wait
+        // Known kinds before unknown ones, then NEW_PRODUCT first (it depends on nothing, and stock requests on its code wait
         // for it even when they were queued earlier), then created_at, then kind.
         public static readonly IComparer<PosStockRequest> ApplyOrder = Comparer<PosStockRequest>.Create((a, b) =>
         {
-            int c = (a.RequestKind == NewProduct ? 0 : 1).CompareTo(b.RequestKind == NewProduct ? 0 : 1);
+            int c = (IsKnown(a.RequestKind) ? 0 : 1).CompareTo(IsKnown(b.RequestKind) ? 0 : 1);
+            if (c != 0) return c;
+            c = (a.RequestKind == NewProduct ? 0 : 1).CompareTo(b.RequestKind == NewProduct ? 0 : 1);
             if (c != 0) return c;
             c = a.CreatedAt.CompareTo(b.CreatedAt);
             if (c != 0) return c;

@@ -16,6 +16,7 @@ namespace Kasir.CloudSync.Tests.TestHelpers
             public PosStockRequest Request;
             public DateTimeOffset? AppliedAt;
             public string AppliedBy;
+            public string AppliedOutcome;
             public int MarkCalls;
             public DateTimeOffset? FailedAt;
             public string FailedReason;
@@ -27,6 +28,8 @@ namespace Kasir.CloudSync.Tests.TestHelpers
         public int FailMarks { get; set; }
         public int FetchCalls { get; private set; }
         public int FailFailedMarks { get; set; }
+        public bool FailFetchApplied { get; set; }
+        public int FetchAppliedCalls { get; private set; }
 
         public PosStockRequest Add(PosStockRequest r)
         {
@@ -54,7 +57,58 @@ namespace Kasir.CloudSync.Tests.TestHelpers
             return Task.FromResult(list);
         }
 
-        public Task<bool> MarkAppliedAsync(Guid id, string registerId, DateTimeOffset appliedAt, CancellationToken ct)
+        // What the website's products.price holds, by product code (the join of the real query). A
+        // product without an entry is not on the website, so none of its changes come back.
+        public Dictionary<string, long> WebsitePrices { get; } = new Dictionary<string, long>(StringComparer.Ordinal);
+        public IReadOnlyCollection<string> LastCodes { get; private set; }
+
+        // Same rule as PostgresPosRequestSource.LatestAppliedPriceChangesSql: the newest applied (not
+        // failed) PRICE_CHANGE of each product, by key order, kept while its new_price is the price the
+        // website holds now or while the product has a PRICE_CHANGE neither applied nor failed, limited
+        // to the product codes.
+        public Task<IReadOnlyList<PriceCatchUpItem>> FetchLatestAppliedPriceChangesAsync(
+            IReadOnlyCollection<string> productCodes, CancellationToken ct)
+        {
+            FetchAppliedCalls++;
+            LastCodes = productCodes;
+            if (FailFetchApplied) throw new TimeoutException("connection to Supabase lost");
+            bool ForHub(Row x) => x.Request.RequestKind == PosRequestKinds.PriceChange && x.Request.ProductCode != null
+                                    && (x.Request.TargetRegister == "hub" || x.Request.TargetRegister == "ALL");
+            IReadOnlyList<PriceCatchUpItem> list = Rows
+                .Where(x => ForHub(x) && x.AppliedAt != null && x.FailedAt == null
+                            && (productCodes == null || productCodes.Contains(x.Request.ProductCode)))
+                .GroupBy(x => x.Request.ProductCode)
+                .Select(g => g.OrderByDescending(x => x.Request.IdempotencyKey, StringComparer.Ordinal).First().Request)
+                .Select(r => new
+                {
+                    Request = r,
+                    NewPrice = NewPriceOf(r),
+                    Pending = Rows.Any(q => ForHub(q) && q.Request.ProductCode == r.ProductCode && q.AppliedAt == null && q.FailedAt == null)
+                })
+                .Where(x => WebsitePrices.TryGetValue(x.Request.ProductCode, out var now)
+                            && ((x.NewPrice != null && now == x.NewPrice) || x.Pending))
+                .Select(x => new PriceCatchUpItem
+                {
+                    Request = x.Request, WebsitePrice = WebsitePrices[x.Request.ProductCode], HasPendingChange = x.Pending
+                })
+                .ToList();
+            return Task.FromResult(list);
+        }
+
+        private static long? NewPriceOf(PosStockRequest r)
+        {
+            try
+            {
+                var t = Newtonsoft.Json.Linq.JObject.Parse(r.PayloadJson ?? "{}")["new_price"];
+                return t != null && t.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? t.ToObject<long>() : (long?)null;
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                return null;
+            }
+        }
+
+        public Task<bool> MarkAppliedAsync(Guid id, string registerId, DateTimeOffset appliedAt, string outcome, CancellationToken ct)
         {
             if (FailMarks > 0)
             {
@@ -67,6 +121,7 @@ namespace Kasir.CloudSync.Tests.TestHelpers
             if (row.AppliedAt != null) return Task.FromResult(false);
             row.AppliedAt = appliedAt;
             row.AppliedBy = registerId;
+            row.AppliedOutcome = outcome;
             return Task.FromResult(true);
         }
 

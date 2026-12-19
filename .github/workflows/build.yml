@@ -82,7 +82,7 @@ jobs:
     # number when Postgres tests are added; never lower it to hide a skip.
     - name: Fail if too few Postgres tests passed
       run: |
-        MIN_PASSED=65
+        MIN_PASSED=77
         passed=$(grep -o 'outcome="Passed"' TestResults/postgres-tests.trx | wc -l)
         echo "Postgres tests passed: $passed (minimum $MIN_PASSED)"
         if [ "$passed" -lt "$MIN_PASSED" ]; then

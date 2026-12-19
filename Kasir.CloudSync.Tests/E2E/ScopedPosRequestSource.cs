@@ -32,7 +32,14 @@ namespace Kasir.CloudSync.Tests.E2E
             return all.Where(_inScope).ToList();
         }
 
-        public Task<bool> MarkAppliedAsync(Guid id, string registerId, DateTimeOffset appliedAt, CancellationToken ct)
+        public async Task<IReadOnlyList<PriceCatchUpItem>> FetchLatestAppliedPriceChangesAsync(
+            IReadOnlyCollection<string> productCodes, CancellationToken ct)
+        {
+            var all = await _inner.FetchLatestAppliedPriceChangesAsync(productCodes, ct).ConfigureAwait(false);
+            return all.Where(x => _inScope(x.Request)).ToList();
+        }
+
+        public Task<bool> MarkAppliedAsync(Guid id, string registerId, DateTimeOffset appliedAt, string outcome, CancellationToken ct)
         {
             if (FailMarks > 0)
             {
@@ -40,7 +47,7 @@ namespace Kasir.CloudSync.Tests.E2E
                 throw new TimeoutException("simulated: connection to Supabase lost after the local apply");
             }
             Marks++;
-            return _inner.MarkAppliedAsync(id, registerId, appliedAt, ct);
+            return _inner.MarkAppliedAsync(id, registerId, appliedAt, outcome, ct);
         }
 
         public Task<bool> MarkFailedAsync(Guid id, string registerId, DateTimeOffset failedAt, string reason, CancellationToken ct)

@@ -317,6 +317,22 @@ namespace Kasir.Data.Repositories
                 if (stored[i] != wanted[i]) throw new PriceChangeBlockedException(TestRegisterMessage);
         }
 
+        // The selling price only (products.price), stamped with the given store wall-clock time
+        // (website time when the price comes from the dashboard). Goes through the same register 99
+        // block as Update, so a practice till never changes a stored price whoever asks.
+        public void UpdateSellingPrice(string productCode, long price, int changedBy, string changedAt)
+        {
+            string blocked = PriceChangeBlockedReason;
+            if (blocked != null) throw new PriceChangeBlockedException(blocked);
+            SqlHelper.ExecuteNonQuery(_db,
+                @"UPDATE products SET price = @price, changed_by = @changedBy, changed_at = @changedAt
+                  WHERE product_code = @code",
+                SqlHelper.Param("@price", price),
+                SqlHelper.Param("@changedBy", changedBy),
+                SqlHelper.Param("@changedAt", changedAt),
+                SqlHelper.Param("@code", productCode));
+        }
+
         public void UpdateCostPrice(string productCode, long costPrice)
         {
             SqlHelper.ExecuteNonQuery(_db,

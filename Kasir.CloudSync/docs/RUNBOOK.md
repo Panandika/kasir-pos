@@ -452,6 +452,140 @@ original is above zero) and counted; the build logs ONE warning with the count
 and the first example. A till-written sale with a quantity that is not a
 multiple of 100 still fails the build loudly: that is a bug, not legacy data.
 
+### Website price changes (`PRICE_CHANGE`) and the release gate
+
+After the cutover the website owns prices. The price page queues a `PRICE_CHANGE`
+request in `pos_stock_requests` (key `PRICE_CHANGE:<code>:<UTC time>`, payload
+`{"price_level":0,"new_price":N,"old_price":O}`, all x100) and the till applies it
+through the same pull as receipts and counts.
+
+**Release gate: every till must run a build that knows `PRICE_CHANGE` before
+`legacy_sync_disabled` is set, and before the cutover date is reached.** The price
+page opens only when both are true, so this is the last moment to update the till.
+
+If a till still runs an older build when the first price change is made:
+
+- The old applier throws `unknown request_kind` for it. That error is not marked
+  as deferred, so the row stays pending and is fetched again every tick.
+- The old pull then holds back every later `PURCHASE`, `RETURN_OUT` and `OPNAME` of
+  that product, every tick, because it treats the unapplied request as an earlier
+  request that failed.
+- The fetch takes the oldest 200 pending rows (`LIMIT 200`, oldest first), so 200 stuck
+  rows would crowd every newer request out of the batch: the whole queue starves, not
+  only that product.
+- Prices on the till stay at the old value, while the website shows the new one.
+
+Fix: update the till to a build with `PRICE_CHANGE`; the pending requests then apply
+in order and nothing is lost.
+
+What this build does with a request kind it does not know (a newer dashboard than
+the till): it leaves the row pending, logs one warning per kind per start ("request_kind
+X is not known to this build ... Update this till to apply it"), holds nothing back,
+and fetches the kinds it can apply first, so unknown rows cannot fill the batch.
+
+Other rules of the price request:
+
+- A price the till can never apply (a manual price code, a price level it does not
+  sell, a missing, fractional, oversized or malformed number, a payload that is not
+  a JSON object) is rejected with a reason and marked failed. The website then puts
+  its own price back to the price the till holds, whatever order the refusals arrive in:
+  after every mark the website price is the new price of the newest change of the product
+  that is not refused (one still waiting counts as not refused), else the price before the
+  first change of its chain. This is computed from the changes' current state, not from what an earlier
+  refusal recorded. It holds for a chain of changes: a change made while an older one still
+  waited belongs to that one's chain, a change made when every older one was already refused
+  or applied starts a new chain on the price it was made on. So a price another writer set
+  between two website changes (a price pushed up from the till, a manual SQL correction) is
+  the price put back, not an older one, and a refusal never walks back through changes that
+  were decided before the refused one was made. Nothing moves while a newer change still
+  waits for the till, or when the website price is not the one the chain says it should be
+  (another writer changed it). While a change waits the website refuses any other write to the
+  price, so such a write can only be forced by hand; one that happens to equal the price the
+  chain says at the moment of a refusal cannot be told apart from the chain's own price and is
+  moved. A refused change is never marked applied afterwards (the mark skips a failed row).
+- A change that finds a newer change already applied (`applied_outcome` =
+  `superseded`) or the same price already in place (`same_price`) writes nothing and
+  is marked applied with that outcome, which the website shows in its history.
+- **Restoring a till from a snapshot** starts with an empty `applied_requests` and
+  an empty `price_history`, and the requests the website already marked applied are
+  never fetched again. A snapshot built before such a change would leave the old price
+  for good, so the restore leaves a marker in config (`price_catchup_pending` = the
+  restore time) and the first pulls run a catch-up. An ordinary start has no marker and
+  asks the website nothing. The catch-up has no age bound (it runs once per restore and
+  reads only the price-change rows of the request queue, so the number of products does
+  not matter).
+  For each product whose newest applied change asks for exactly the price the website
+  holds now (a change the website has moved on from, or put back after a refusal, is
+  never replayed), the till writes that price, with a `price_history` row, and records
+  the change in `applied_requests` so the newer-only rule holds afterwards. It writes
+  nothing when the till already holds the price, and **never overwrites a price edited
+  on this till after the restore**. An edit is a product row written by a person after
+  the restore: `products.changed_at` is a local time (no offset) at or after the restore
+  time and `changed_by` is not 0, the pull's own user (text that cannot be read counts as
+  an edit too). A row that came from the snapshot carries the website's clock with an
+  offset (`...Z`) and is never an edit, whatever this till's clock says. The log says
+  "left as it is" for an edit. The row is read again inside the transaction that writes
+  the price, so an edit that lands in between wins.
+  A product that could not be done on a tick (database busy, product not here yet, or a
+  newer change of it still waiting on the website: if that one is refused the price goes
+  back to the applied one) is retried on later ticks, at most 10; after that the marker
+  is cleared and the log lists the products given up on, so check those prices against
+  the website. A failed read of the website is retried on the next tick and does not
+  block the normal pull.
+  **Order: restore, then start CloudSync.** The restore only writes
+  `data\kasir.db.cloud-staging` (the POS first-run screen); the POS copies it to
+  `kasir.db` when it starts on a fresh install. The CloudSync worker is a separate process
+  that opens an existing `kasir.db` once and keeps that one connection, and it remembers
+  per process that the catch-up is done. So it is never in the middle of a restore, but
+  a worker that was already running keeps working on the database it opened: start (or
+  restart) CloudSync after the restored till has run once, and it runs the catch-up on
+  its first tick. (Not tried on Windows: what happens when the file is replaced under a
+  running worker.)
+  Known limits:
+  - A product a person edited for another reason after the restore (a name, a cost) also
+    counts as edited and keeps its snapshot price. The same goes for a product whose cost
+    the pull updated (a PURCHASE writes `changed_at` but leaves `changed_by` as it was) when
+    that `changed_by` is not 0. The pull only gets to that product before the catch-up if
+    the catch-up could not do it on the first tick (busy, not here yet), because the first
+    tick runs the catch-up before the pull writes anything.
+  - A product a person edited on the till and that the pull then changed (a status or
+    pack change, which write `changed_by` 0) looks unedited; its price is then replaced.
+  - A change refused after the snapshot was built, with no applied change behind it, is
+    not brought to the till (the next price change from the website fixes it).
+  - The catch-up giving up, and a price left as it is because it was edited, are visible
+    only in the till's log. The website still shows "Sudah di kasir" for that change. Check
+    the log of the CloudSync service after a restore (`left as it is`, `gave up`).
+- The till's own price screen still writes prices after the cutover, and the website
+  does not see those changes in its history. Closing that is the offline-fallback
+  step.
+
+#### Cutover-day checklist for prices
+
+Do these in order; each one closes a way for a price on the website and the price on
+the till to end up apart.
+
+1. **Update every till** to a build that knows `PRICE_CHANGE` (see the release gate
+   above) before the cutover date and before the old sync is switched off.
+2. **Check the nightly script copy on the master laptop (Laptop1).** The script that
+   actually runs there is `C:\sync\dbf_to_supabase.py`, not the copy in the repository.
+   It must contain the `legacy_sync_disabled` check:
+   `findstr /C:"legacy_sync_disabled" C:\sync\dbf_to_supabase.py` prints the line
+   inside `cutover_disabled()`, and `findstr /C:"cutover_disabled" C:\sync\dbf_to_supabase.py`
+   prints its definition and its call in `run_sync`. A copy without it keeps overwriting
+   website prices every night, whatever the switch says.
+3. **Switch the old sync off** (website, Sync DBF page, card "Kontrol cutover", button
+   "Matikan sync legacy"), then **wait at least 10 minutes before changing any price.**
+   The check runs only when a run starts: a run already in progress keeps writing its
+   prices for up to about 9 minutes (the longest observed on Win7). Before the first
+   price change also check `legacy_sync_run_log` has no run still in status `running`.
+4. **Change prices only on the website** ("ubah harga hanya lewat website"). The till's
+   own price screen (and the product form) is still a second writer: a price set there
+   is not in the website's history and is overwritten by the next website change of that
+   product. Tell the people at the till not to use it.
+5. **Do not switch the old sync back on** ("Aktifkan kembali sync legacy") unless the
+   FoxPro till is in use again: the nightly run overwrites the prices set on the website
+   with FoxPro's. The button's confirmation says so.
+
 ### Known limits
 
 - **Products are not uploaded by this path.** A sale of a product the cloud does
