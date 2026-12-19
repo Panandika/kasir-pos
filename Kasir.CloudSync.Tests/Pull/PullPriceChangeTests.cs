@@ -56,7 +56,7 @@ namespace Kasir.CloudSync.Tests.Pull
         // Rp 5.000, with a quantity-break tier and a customer tier that a price change must leave alone.
         private void SeedProduct(string code, SqliteConnection db = null)
         {
-            new ProductRepository(db ?? _db).Insert(new Product
+            new ProductRepository(db ?? _db).InsertFromSystem(new Product
             {
                 ProductCode = code, Name = code, Price = 500000, Price1 = 480000, Price2 = 450000, Price3 = 430000, Price4 = 400000,
                 QtyBreak2 = 6, BuyingPrice = 300000, CostPrice = 310000,
@@ -792,7 +792,7 @@ namespace Kasir.CloudSync.Tests.Pull
             await _pull.TickAsync(CancellationToken.None);
             Marker.Should().NotBeEmpty("the product is not here yet");
 
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P404", Name = "P404", Price = 250000, ChangedBy = 1,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

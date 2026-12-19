@@ -43,7 +43,7 @@ namespace Kasir.CloudSync.Tests.Pull
         {
             _db = TestDb.Create();
             new ConfigRepository(_db).Set("register_id", "01");
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "P001", Price = 500000, CostPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

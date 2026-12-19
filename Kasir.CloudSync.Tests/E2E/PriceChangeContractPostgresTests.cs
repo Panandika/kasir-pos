@@ -80,7 +80,7 @@ namespace Kasir.CloudSync.Tests.E2E
 
             _db = TestDb.Create();
             new ConfigRepository(_db).Set("register_id", "01");
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = _code, Name = "BARANG UJI HARGA " + _run, DeptCode = "10", Unit = "PCS",
                 Price = 500000, BuyingPrice = 300000, CostPrice = 300000,
@@ -203,7 +203,7 @@ namespace Kasir.CloudSync.Tests.E2E
             var config = new ConfigRepository(db);
             config.Set("register_id", "01");
             config.Set(PullService.PriceCatchUpPendingKey, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
-            new ProductRepository(db).Insert(new Product
+            new ProductRepository(db).InsertFromSystem(new Product
             {
                 ProductCode = _code, Name = "BARANG UJI HARGA " + _run, DeptCode = "10", Unit = "PCS",
                 Price = 500000, BuyingPrice = 300000, CostPrice = 300000,
