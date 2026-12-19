@@ -258,7 +258,10 @@ because it can no longer tell "off on purpose" from "dead").
   goes red again 2 minutes after it starts if the items are still stuck.
 - **A shutdown that did not happen.** If the process is still running two minutes
   after a closing beat (something cancelled the shutdown), the signal carries on,
-  and its next beat reopens the day on the website.
+  and its next beat reopens the day on the website. Known limit: the closing beat is sent
+  once per run of the program, so the real exit after such a called-off shutdown sends none
+  and the website shows that till as stopped without a clean close until it next starts.
+  Nothing in the POS calls off a shutdown today.
 - **Exit time.** Closing waits for the signal at most 3 seconds, plus up to half a
   second of slack for the thread that waits, so 3.5 seconds at the very worst and
   well under a second with a working link. Any other wait the closing window adds

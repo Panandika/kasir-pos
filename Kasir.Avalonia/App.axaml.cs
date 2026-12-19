@@ -34,8 +34,9 @@ public partial class App : Application
         {
             desktop.MainWindow = new ShellWindow();
             // Windows shutting down or logging off ends the session through here (the window may
-            // not get to close first); an ordinary exit passes here too. Nothing in the POS cancels
-            // a shutdown, so reaching this means the till is being closed. Once only.
+            // not get to close first); an ordinary exit may pass here too. Nothing in the POS cancels
+            // a shutdown today. The wait happens once per closing; the uploader is stopped only in
+            // ShellWindow.OnClosed, because once stopped it cannot be started again.
             desktop.ShutdownRequested += (_, _) => ExitWait.RunOnce();
         }
 

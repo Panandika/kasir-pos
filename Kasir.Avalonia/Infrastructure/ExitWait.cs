@@ -20,7 +20,9 @@ public static class ExitWait
 {
     public static readonly TimeSpan Bound = TimeSpan.FromMilliseconds(3500);
     private static readonly TimeSpan PrintDrain = TimeSpan.FromSeconds(3);
-    private const long CloseSlowMs = 3000;   // the closing signal's own limit
+    // The closing signal gives up at 3 s; a call that took nearly that long counts as slow
+    // (timers fire a little early or late).
+    private const long CloseSlowMs = 2900;
 
     // The first call counts for this long; after that a new closing may wait again (a closing
     // that did not end the program must not use up the wait of the real exit later).
@@ -48,16 +50,28 @@ public static class ExitWait
         // A slow close reported from the store: this says which side ran out of time.
         try
         {
-            int p = Volatile.Read(ref print);
-            long c = Volatile.Read(ref closeMs);
-            bool printLate = p != 1, closeLate = c < 0 || c >= CloseSlowMs;
-            if (all && !printLate && !closeLate) return;
-            CrashLog.WriteMessage("Exit", "Closing was slow. Printer: "
-                + (p == 1 ? "idle" : p == 2 ? "a receipt was still going out after 3 s" : "no answer in time")
-                + ". Closing signal: "
-                + (c < 0 ? "no answer in time" : c >= CloseSlowMs ? "gave up after " + c + " ms" : "sent in " + c + " ms") + ".");
+            var line = SlowCloseLine(all, Volatile.Read(ref print), Volatile.Read(ref closeMs));
+            if (line != null) CrashLog.WriteMessage("Exit", line);
         }
         catch { }
+    }
+
+    /// <summary>
+    /// The log line for a slow closing, or null when nothing was slow. It reports only what was
+    /// measured here: whether the printer went idle, and how long the closing-signal call took to
+    /// come back (not whether the website received it; the uploader logs that itself).
+    /// print: 0 = no answer in time, 1 = idle, 2 = a receipt was still going out.
+    /// closeMs: how long the call took, -1 = it had not come back in time.
+    /// </summary>
+    public static string? SlowCloseLine(bool bothInTime, int print, long closeMs)
+    {
+        bool closeLate = closeMs < 0 || closeMs >= CloseSlowMs;
+        if (bothInTime && print == 1 && !closeLate) return null;
+        return "Closing was slow. Printer: "
+            + (print == 1 ? "idle" : print == 2 ? "a receipt was still going out after 3 s" : "no answer in time")
+            + ". Closing signal: "
+            + (closeMs < 0 ? "the call had not come back in time" : "the call came back after " + closeMs + " ms")
+            + ".";
     }
 
     /// <summary>

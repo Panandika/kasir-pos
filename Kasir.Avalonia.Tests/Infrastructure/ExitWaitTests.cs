@@ -154,4 +154,38 @@ public class ExitWaitTests
             left.Wait(Long);
         }
     }
+
+    [Test]
+    public void AQuickClose_WritesNoLogLine()
+    {
+        Assert.That(ExitWait.SlowCloseLine(true, 1, 0), Is.Null, "uploader off: the call comes back at once");
+        Assert.That(ExitWait.SlowCloseLine(true, 1, 850), Is.Null);
+        Assert.That(ExitWait.SlowCloseLine(true, 1, 2899), Is.Null);
+    }
+
+    [Test]
+    public void ASlowClose_NamesTheSlowSide()
+    {
+        Assert.That(ExitWait.SlowCloseLine(true, 2, 120),
+            Is.EqualTo("Closing was slow. Printer: a receipt was still going out after 3 s. Closing signal: the call came back after 120 ms."));
+        Assert.That(ExitWait.SlowCloseLine(true, 1, 2900),
+            Is.EqualTo("Closing was slow. Printer: idle. Closing signal: the call came back after 2900 ms."));
+        Assert.That(ExitWait.SlowCloseLine(false, 1, -1),
+            Is.EqualTo("Closing was slow. Printer: idle. Closing signal: the call had not come back in time."));
+        Assert.That(ExitWait.SlowCloseLine(false, 0, -1),
+            Is.EqualTo("Closing was slow. Printer: no answer in time. Closing signal: the call had not come back in time."));
+        Assert.That(ExitWait.SlowCloseLine(false, 1, 100), Is.Not.Null, "the bound was hit: always a line");
+    }
+
+    [Test]
+    public void TheGuard_ReportsWhetherBothFinishedInTime()
+    {
+        bool? inTime = null;
+        Assert.That(ExitWait.RunOnce(() => { }, () => { }, Long, () => 1_000, r => inTime = r), Is.True);
+        Assert.That(inTime, Is.True);
+
+        inTime = null;
+        Assert.That(ExitWait.RunOnce(() => { }, () => { }, Long, () => 1_001, r => inTime = r), Is.False);
+        Assert.That(inTime, Is.Null, "a call that does not wait reports nothing");
+    }
 }
