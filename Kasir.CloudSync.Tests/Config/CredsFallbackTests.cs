@@ -58,6 +58,69 @@ namespace Kasir.CloudSync.Tests.Config
             File.Exists(CloudSyncCredentialStore.FilePath).Should().BeTrue();
         }
 
+        // The uploader inside the POS tells "not set up" (nothing to retry) from "there but cannot be read
+        // right now" (a locked or damaged file: the start is tried again).
+        [Test]
+        public void TheHostsCredentialRead_ReturnsEmptyWhenThereIsNoFile_AndTheConnectionWhenItCanRead()
+        {
+            Kasir.CloudSync.Hosting.CloudUploadHost.CredentialsConnectionString().Should().BeEmpty("no file: not set up");
+
+            CloudSyncCredentialStore.TrySave(Sample()).Should().BeTrue();
+            Kasir.CloudSync.Hosting.CloudUploadHost.CredentialsConnectionString().Should().Contain("Password=pw-1");
+        }
+
+        [Test]
+        public void TheHostsCredentialRead_ThrowsWhenTheFileIsThereButCannotBeRead()
+        {
+            File.WriteAllText(CloudSyncCredentialStore.FilePath, "this is not a credentials file");
+
+            Action read = () => Kasir.CloudSync.Hosting.CloudUploadHost.CredentialsConnectionString();
+
+            read.Should().Throw<IOException>("a start that fails is tried again; 'no credentials' is not");
+        }
+
+        // The store is read ONCE per attempt: a file that cannot be read a moment ago and can now
+        // must not be taken for "no credentials" by a second read that happens to succeed.
+        [Test]
+        public void TheHostsCredentialRead_ReadsTheStoreOnce_AndUsesWhatItGot()
+        {
+            int loads = 0;
+            string Read(Func<CloudSyncCreds> load, bool filePresent) =>
+                Kasir.CloudSync.Hosting.CloudUploadHost.CredentialsConnectionString(load, () => filePresent);
+
+            Read(() => { loads++; return Sample(); }, true).Should().Contain("Password=pw-1");
+            loads.Should().Be(1);
+
+            loads = 0;
+            Action unreadable = () => Read(() => { loads++; return null; }, true);
+            unreadable.Should().Throw<IOException>();
+            loads.Should().Be(1, "no second look that could succeed and be thrown away");
+
+            loads = 0;
+            Read(() => { loads++; return null; }, false).Should().BeEmpty("no file: not set up");
+            loads.Should().Be(1);
+        }
+
+        [Test]
+        public void TheHostsCredentialRead_ThrowsForAnUnreadableOlderPlaintextFileToo()
+        {
+            File.WriteAllText(CloudSyncCredentialStore.LegacyPlaintextPath, "this is not a credentials file");
+
+            Action read = () => Kasir.CloudSync.Hosting.CloudUploadHost.CredentialsConnectionString();
+
+            read.Should().Throw<IOException>();
+        }
+
+        [Test]
+        public void TheHostsCredentialRead_ReturnsEmptyForAReadableFileWithMissingFields_NoRetry()
+        {
+            var c = Sample();
+            c.Password = "";
+            CloudSyncCredentialStore.TrySave(c).Should().BeTrue();
+
+            Kasir.CloudSync.Hosting.CloudUploadHost.CredentialsConnectionString().Should().BeEmpty();
+        }
+
         [Test]
         public void MissingOrIncomplete_ReturnsEmpty()
         {

@@ -3,6 +3,8 @@ using System;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using Kasir.Avalonia.Diagnostics;
+using Kasir.Avalonia.Infrastructure;
+using Kasir.Data;
 using Kasir.Services;
 using Kasir.Utils;
 
@@ -12,6 +14,9 @@ class Program
 {
     // Startup stopwatch — started before Avalonia initialises; stopped when main window opens.
     internal static readonly Stopwatch StartupWatch = Stopwatch.StartNew();
+
+    // How long a second copy waits for a first one that is closing before it gives up.
+    private static readonly TimeSpan AnotherCopyWait = TimeSpan.FromSeconds(6);
 
     // Initialization code. Don't use any Avalonia, third-party APIs or any
     // SynchronizationContext-reliant code before AppMain is called: things aren't initialized
@@ -28,6 +33,18 @@ class Program
         }
 
         RegisterProcessCrashHandlers();
+
+        // One copy of the program per data folder: a second copy on the same kasir.db would count
+        // receipt numbers and upload beside the first. Taken before anything touches the install
+        // folder or the database, held until the program ends (the system lets go of it however it
+        // ends). A copy that is still shutting down gets a few seconds to finish. Another install
+        // with its own data folder is not affected.
+        using var instance = SingleInstanceGuard.Acquire(DbConnection.DatabasePath, AnotherCopyWait);
+        if (!instance.Acquired)
+        {
+            AlreadyRunningNotice.Show();
+            return 0;
+        }
 
         try
         {

@@ -489,6 +489,143 @@ namespace Kasir.Tests.Data.Repositories
             _repo.GetRefusedCloud(10, new[] { "sales" }, 0).Should().BeEmpty();
         }
 
+        // The id of the longest-waiting row: it moves only when that row (or rows older than the
+        // next one) leave, so a reading that does not move between two looks means nothing left.
+        [Test]
+        public void OldestCloudWaitingId_IsTheLowestWaitingId_AndZeroWhenNothingWaits()
+        {
+            ConfigureLan(false);
+            _repo.GetOldestCloudWaitingId(null).Should().Be(0, "an empty queue has no oldest row");
+
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0002", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0003", "pending");
+            var rows = _repo.GetPendingCloud(10);
+            _repo.GetOldestCloudWaitingId(new[] { "sales" }).Should().Be(rows[0].Id);
+
+            _repo.MarkCloudSynced(rows[0].Id);
+            _repo.GetOldestCloudWaitingId(new[] { "sales" }).Should().Be(rows[1].Id, "it moves up as the oldest leaves");
+
+            _repo.MarkCloudSynced(rows[1].Id);
+            _repo.MarkCloudSynced(rows[2].Id);
+            _repo.GetOldestCloudWaitingId(new[] { "sales" }).Should().Be(0);
+        }
+
+        [Test]
+        public void OldestCloudWaitingId_SeesTheSameRowsTheCountSees_AndNothingElse()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "products", "P1", "pending");                       // not a table the cloud ships
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending", cloudSynced: 1, cloudSyncedAt: "2026-12-16 10:00:00");
+            InsertRow("01", "sales", "KLR-01-2612-0002", "pending");
+            var waiting = _repo.GetPendingCloud(10, new[] { "sales" }).Single();
+            InsertRow("01", "sales", "KLR-01-2612-0003", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0004", "pending");
+            var notForUpload = _repo.GetPendingCloud(10, new[] { "sales" }).First(e => e.RecordKey == "KLR-01-2612-0003");
+            _repo.MarkCloudNotForUpload(notForUpload.Id, "test");
+
+            _repo.GetOldestCloudWaitingId(new[] { "sales" }).Should().Be(waiting.Id,
+                "uploaded rows, rows marked not for upload and tables the cloud does not ship are not waiting");
+            _repo.CountCloudWaiting(new[] { "sales" }).Should().Be(2);
+            _repo.GetOldestCloudWaitingId(new[] { "stock_movements" }).Should().Be(0);
+        }
+
+        // A row the uploader will never send (the cloud holds a different sale under its journal_no,
+        // or it is another register's receipt) is not "waiting": it must neither inflate the count
+        // nor pin the oldest id, or every beat would read "stuck". It is reported on its own.
+        [Test]
+        public void RefusedAndForeignRows_AreNotWaiting_ButStayUnsent()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");   // refused by the guard
+            InsertRow("01", "sales", "KLR-02-2612-0001", "pending");   // another register's receipt
+            InsertRow("01", "sales", "KLR-02-2612-0001", "pending");   // queued twice
+            InsertRow("01", "sales", "KLR-01-2612-0002", "pending");   // really waiting
+            InsertRow("01", "sales", "KLR-01-2612-0003", "pending");   // really waiting
+            var rows = _repo.GetPendingCloud(10);
+            _repo.MarkCloudConflict(rows.Single(e => e.RecordKey == "KLR-01-2612-0001").Id, "x");
+            foreach (var e in rows.Where(e => e.RecordKey.StartsWith("KLR-02-")))
+                _repo.MarkCloudForeignRegister(e.Id, "another register");
+            var firstWaiting = rows.Single(e => e.RecordKey == "KLR-01-2612-0002").Id;
+
+            _repo.CountCloudWaiting(new[] { "sales" }).Should().Be(2, "only the two rows the uploader will send");
+            _repo.GetOldestCloudWaitingId(new[] { "sales" }).Should().Be(firstWaiting,
+                "a refused row older than everything else must not be the oldest waiting one");
+            _repo.CountCloudUnsent(new[] { "sales" }).Should().Be(5, "the step 1 count still includes every row not uploaded");
+            _repo.CountCloudJournalConflicts().Should().Be(1);
+            _repo.CountCloudForeignRegister().Should().Be(1, "one receipt, queued twice");
+        }
+
+        [Test]
+        public void ARefusedRow_ThatWasUploaded_IsNeitherWaitingNorAConflict()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            var row = _repo.GetPendingCloud(10).Single();
+            _repo.MarkCloudConflict(row.Id, "x");
+            _repo.CountCloudWaiting(new[] { "sales" }).Should().Be(0);
+
+            _repo.MarkCloudSynced(row.Id);
+
+            _repo.CountCloudWaiting(new[] { "sales" }).Should().Be(0, "uploaded rows are not waiting");
+            _repo.CountCloudJournalConflicts().Should().Be(0);
+        }
+
+        // The marks only mean something on a receipt row; a row of another table that happens to
+        // carry the same words in its error is still sent.
+        [Test]
+        public void TheMarks_AreReadOnReceiptRowsOnly()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "products", "P1", "synced");
+            InsertRow("01", "products", "P2", "synced");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE sync_queue SET last_error = 'journal_conflict: x' WHERE record_key = 'P1';"
+                                + "UPDATE sync_queue SET last_error = 'foreign_register: x' WHERE record_key = 'P2'";
+                cmd.ExecuteNonQuery();
+            }
+
+            _repo.CountCloudWaiting(new[] { "products" }).Should().Be(2);
+            _repo.GetOldestCloudWaitingId(new[] { "products" }).Should().BeGreaterThan(0);
+            _repo.CountCloudForeignRegister().Should().Be(0, "only receipt rows are another register's");
+        }
+
+        // A note left on a row that went out all the same (the copy of the receipt reached the
+        // website another way) is not a clash any more.
+        [Test]
+        public void ANoteOnARowThatIsAlreadyUploaded_IsNotCounted()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-02-2612-0001", "pending");
+            var row = _repo.GetPendingCloud(10).Single();
+            _repo.MarkCloudForeignRegister(row.Id, "another register");
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE sync_queue SET cloud_synced = 1";
+                cmd.ExecuteNonQuery();
+            }
+
+            _repo.CountCloudForeignRegister().Should().Be(0);
+        }
+
+        [Test]
+        public void ARowWithAnyOtherError_IsStillWaiting_AndAnUnmarkedRowWithoutAnErrorToo()
+        {
+            ConfigureLan(false);
+            InsertRow("01", "sales", "KLR-01-2612-0001", "pending");
+            InsertRow("01", "sales", "KLR-01-2612-0002", "pending");
+            var rows = _repo.GetPendingCloud(10);
+            using (var cmd = _db.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE sync_queue SET last_error = 'connection reset' WHERE record_key = 'KLR-01-2612-0002'";
+                cmd.ExecuteNonQuery();
+            }
+
+            _repo.CountCloudWaiting(new[] { "sales" }).Should().Be(2, "a transport error is retried, so the row is waiting; a row with no error is too");
+            _repo.GetOldestCloudWaitingId(new[] { "sales" }).Should().Be(rows[0].Id);
+        }
+
         [Test]
         public void MarkingARowUploaded_ClearsTheAnotherRegisterNote_ButKeepsAnyOtherError()
         {

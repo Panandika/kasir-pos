@@ -33,6 +33,11 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             desktop.MainWindow = new ShellWindow();
+            // Windows shutting down or logging off ends the session through here (the window may
+            // not get to close first); an ordinary exit may pass here too. Nothing in the POS cancels
+            // a shutdown today. The wait happens once per closing; the uploader is stopped only in
+            // ShellWindow.OnClosed, because once stopped it cannot be started again.
+            desktop.ShutdownRequested += (_, _) => ExitWait.RunOnce();
         }
 
         // Footer status models — best-effort, must not block UI thread.
