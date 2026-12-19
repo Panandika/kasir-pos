@@ -54,7 +54,7 @@ namespace Kasir.CloudSync.Tests.Pull
         {
             var repo = new ProductRepository(_db);
             if (repo.GetByCode(code) != null) return;
-            repo.Insert(new Product
+            repo.InsertFromSystem(new Product
             {
                 ProductCode = code, Name = code, Price = 500000, CostPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

@@ -91,6 +91,13 @@
                   FontFamily="{DynamicResource JetBrainsMonoFont}"
                   FontSize="13" />
         </StackPanel>
+        <Button x:Name="BtnPrinterTest"
+                Content="Uji Printer: lebar, huruf, stop bit, status (F4)"
+                MinWidth="450" MinHeight="34"
+                HorizontalAlignment="Center"
+                Background="{DynamicResource BgSelectedBrush}" Foreground="{DynamicResource FgPrimaryBrush}"
+                FontFamily="{DynamicResource JetBrainsMonoFont}"
+                FontSize="13" />
       </StackPanel>
     </Panel>
   </DockPanel>

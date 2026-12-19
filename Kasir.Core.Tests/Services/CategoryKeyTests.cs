@@ -162,12 +162,12 @@ namespace Kasir.Tests.Services
         {
             // L3: category keys (and code "1") have no stock to count.
             var repo = new ProductRepository(_db);
-            repo.Insert(new Product
+            repo.InsertFromSystem(new Product
             {
                 ProductCode = "1", Name = "Barang Tanpa Kode", Status = "A",
                 OpenPrice = "Y", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
             });
-            repo.Insert(new Product
+            repo.InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "TEST", Price = 500000, Status = "A",
                 OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
@@ -188,7 +188,7 @@ namespace Kasir.Tests.Services
             // (owner decision 2026-10-17, dashboard 0092), so it is on the sheet.
             var repo = new ProductRepository(_db);
             foreach (var code in new[] { "2", "44", "99", "P001" })
-                repo.Insert(new Product
+                repo.InsertFromSystem(new Product
                 {
                     ProductCode = code, Name = "TEST " + code, Price = 500000, Status = "A",
                     OpenPrice = code == "P001" ? "N" : "Y", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

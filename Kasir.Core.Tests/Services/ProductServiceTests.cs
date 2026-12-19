@@ -26,6 +26,7 @@ namespace Kasir.Tests.Services
         {
             _db = TestDb.Create();
             new ConfigRepository(_db).Set("register_id", "01");
+            new ConfigRepository(_db).Set(ProductCreationPolicy.ConfigKey, "true"); // creation is off by default
             new Migration_013().Up(_db); // category rows (dept per category)
             _products = new ProductRepository(_db);
             _service = new ProductService(_db, new FakeClock(new DateTime(2026, 10, 8, 11, 0, 0)));
@@ -40,7 +41,7 @@ namespace Kasir.Tests.Services
 
         private void Existing(string code, string status = "A")
         {
-            _products.Insert(new Product
+            _products.InsertFromSystem(new Product
             {
                 ProductCode = code, Name = "ADA " + code, Price = 100, Status = status,
                 OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

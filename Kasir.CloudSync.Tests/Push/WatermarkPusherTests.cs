@@ -554,7 +554,7 @@ namespace Kasir.CloudSync.Tests.Push
         {
             // Acceptance: a sale in the POS creates a stock_movements row in the mirror
             // with x100 qty and the store-time (WITA) instant it happened.
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "LAMPU 10W", Price = 2500000, CostPrice = 1800000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

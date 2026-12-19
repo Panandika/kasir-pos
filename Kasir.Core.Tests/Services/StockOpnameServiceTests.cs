@@ -32,12 +32,12 @@ namespace Kasir.Tests.Services
             _inventory = new InventoryService(_db);
 
             new ConfigRepository(_db).Set("register_id", "01");
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "TEST", Price = 500000, BuyingPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
             });
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P002", Name = "TEST 2", Price = 500000, BuyingPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

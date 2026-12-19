@@ -72,7 +72,7 @@ public class OpnameViewTests
         DbConnection.InitializeDatabase();
         var repo = new ProductRepository(DbConnection.GetConnection());
         foreach (var (code, name) in new[] { ("OP1", "AAA OPNAME SATU"), ("OP2", "AAB OPNAME DUA") })
-            repo.Insert(new Product
+            repo.InsertFromSystem(new Product
             {
                 ProductCode = code, Name = name, Price = 100000, Status = "A",
                 OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

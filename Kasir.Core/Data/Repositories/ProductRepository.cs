@@ -170,7 +170,23 @@ namespace Kasir.Data.Repositories
                 SqlHelper.Param("@limit", limit));
         }
 
+        // Why a product may not be created at this till right now, or null when it may.
+        // Read from config every call.
+        public string CreateBlockedReason =>
+            ProductCreationPolicy.IsAllowed(new ConfigRepository(_db)) ? null : ProductCreationPolicy.BlockedMessage;
+
+        // Creates a product at the till (product screen, quick intake): refused while creation
+        // is switched off, whatever screen asks. The gate is here so that no caller can forget
+        // it; products that come from elsewhere use InsertFromSystem.
         public int Insert(Product product)
+        {
+            if (CreateBlockedReason != null) throw new ProductCreationBlockedException();
+            return InsertFromSystem(product);
+        }
+
+        // Writes a product that was not created at the till: a website request, a restored or
+        // pulled snapshot, seed data, test fixtures. Not subject to the till's creation gate.
+        public int InsertFromSystem(Product product)
         {
             SqlHelper.ExecuteNonQuery(_db,
                 @"INSERT INTO products (product_code, account_code, dept_code, name, status,

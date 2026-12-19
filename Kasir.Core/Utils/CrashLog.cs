@@ -24,13 +24,39 @@ namespace Kasir.Utils
             WriteTo(LogPath, source, ex, DateTime.Now, DefaultMaxBytes);
         }
 
+        /// <summary>Appends one plain message (no exception) to the log, e.g. a receipt that did not print.</summary>
+        public static void WriteMessage(string source, string message)
+        {
+            WriteMessageTo(LogPath, source, message, DateTime.Now, DefaultMaxBytes);
+        }
+
+        public static bool WriteMessageTo(string path, string source, string message, DateTime timestamp, long maxBytes)
+        {
+            string entry = "==== " + timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                + " | v" + SafeVersion() + " | " + source + " ====" + Environment.NewLine
+                + message + Environment.NewLine + Environment.NewLine;
+            return AppendEntry(path, entry, maxBytes);
+        }
+
         /// <summary>Appends one entry to <paramref name="path"/>; false when it could not be written.</summary>
         public static bool WriteTo(string path, string source, Exception ex, DateTime timestamp, long maxBytes)
         {
             try
             {
+                return AppendEntry(path, FormatEntry(source, ex, timestamp, SafeVersion()), maxBytes);
+            }
+            catch
+            {
+                // Logging must never take the app down.
+                return false;
+            }
+        }
+
+        private static bool AppendEntry(string path, string entry, long maxBytes)
+        {
+            try
+            {
                 if (string.IsNullOrEmpty(path)) return false;
-                string entry = FormatEntry(source, ex, timestamp, SafeVersion());
                 lock (Gate)
                 {
                     string dir = Path.GetDirectoryName(path);

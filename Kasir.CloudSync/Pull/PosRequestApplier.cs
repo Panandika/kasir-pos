@@ -497,7 +497,7 @@ namespace Kasir.CloudSync.Pull
                 throw Invalid(r, "payload.conversion1 (x100 stock units per pack) must be >= 100");
             if (unit2 != null && unit2.Length > 6) throw Invalid(r, "payload.unit2 is longer than 6");
 
-            _products.Insert(new Product
+            _products.InsertFromSystem(new Product
             {
                 ProductCode = code,
                 Name = name,

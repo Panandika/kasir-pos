@@ -63,7 +63,7 @@ namespace Kasir.CloudSync.Tests.Outbox
             config.Set("register_id", "01");
             config.Set("cloud_upload_enabled", "true");
             foreach (var code in new[] { "P001", "P002", "P003" })
-                new ProductRepository(_db).Insert(new Product
+                new ProductRepository(_db).InsertFromSystem(new Product
                 {
                     ProductCode = code, Name = "ITEM " + code, Price = 2500000, CostPrice = 1800000,
                     Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

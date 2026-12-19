@@ -35,7 +35,7 @@ namespace Kasir.Tests.Data
 
         private void InsertTestProduct(string code, string name)
         {
-            _productRepo.Insert(new Product
+            _productRepo.InsertFromSystem(new Product
             {
                 ProductCode = code,
                 Name = name,

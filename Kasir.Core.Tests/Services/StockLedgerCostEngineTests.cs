@@ -38,7 +38,7 @@ namespace Kasir.Tests.Services
             _config = new ConfigRepository(_db);
             _config.Set("register_id", "01");
             _config.Set(InventoryService.CostEngineOwnsCostPriceKey, "true");
-            _products.Insert(new Product
+            _products.InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "P001", Price = 800000, CostPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

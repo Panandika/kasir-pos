@@ -179,7 +179,7 @@ namespace Kasir.CloudSync.Tests.E2E
                            VALUES (@c, @n, '10', 'A', 'PCS', 500000, 300000, 300000, @v)
                            ON CONFLICT (product_code) DO NOTHING",
                 ("@c", code), ("@n", "BARANG UJI " + code), ("@v", _vendor));
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = code, Name = "BARANG UJI " + code, DeptCode = "10", Unit = "PCS",
                 Price = 500000, BuyingPrice = 300000, CostPrice = 300000, VendorCode = _vendor,

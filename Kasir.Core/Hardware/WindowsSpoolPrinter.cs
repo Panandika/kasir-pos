@@ -8,7 +8,7 @@ namespace Kasir.Hardware
     /// Sends raw ESC/POS bytes to a Windows print queue via winspool.drv RAW datatype.
     /// Bypasses GDI; the driver passes bytes through to the printer firmware untouched.
     /// </summary>
-    public class WindowsSpoolPrinter : IRawPrinter
+    public class WindowsSpoolPrinter : IRawPrinter, IDeliveryTracking
     {
         private readonly string _printerName;
 
@@ -19,9 +19,13 @@ namespace Kasir.Hardware
 
         public string LastError { get; private set; }
 
+        // Set the moment the first bytes are handed to the spooler.
+        public bool BytesMayHaveLeft { get; private set; }
+
         public bool Send(byte[] data)
         {
             LastError = null;
+            BytesMayHaveLeft = false;
             if (string.IsNullOrEmpty(_printerName)) { LastError = "Nama printer kosong"; return false; }
             if (data == null || data.Length == 0) { LastError = "Data kosong"; return false; }
 
@@ -94,6 +98,7 @@ namespace Kasir.Hardware
                     return false;
                 }
 
+                BytesMayHaveLeft = true;
                 bool ok = WritePrinter(hPrinter, data, data.Length, out int written);
                 if (!ok || written != data.Length)
                 {

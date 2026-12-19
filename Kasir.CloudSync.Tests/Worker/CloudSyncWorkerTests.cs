@@ -76,7 +76,7 @@ namespace Kasir.CloudSync.Tests.Worker
 
         private void SeedProduct(string code)
         {
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = code, Name = code, Price = 2500000, CostPrice = 1800000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

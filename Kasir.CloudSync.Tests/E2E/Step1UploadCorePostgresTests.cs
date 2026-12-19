@@ -75,7 +75,7 @@ namespace Kasir.CloudSync.Tests.E2E
             new ConfigRepository(_db).Set("register_id", "01");
             new ConfigRepository(_db).Set("cloud_upload_enabled", "true");
             foreach (var code in new[] { "P001", "P002", "P003", "PLOCAL" })
-                new ProductRepository(_db).Insert(new Product
+                new ProductRepository(_db).InsertFromSystem(new Product
                 {
                     ProductCode = code, Name = "ITEM " + code, Price = 2500000, CostPrice = 1800000,
                     Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

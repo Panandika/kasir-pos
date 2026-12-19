@@ -28,7 +28,7 @@ namespace Kasir.Tests.Services
             _db = TestDb.Create();
             _clock = new FakeClock(new DateTime(2026, 10, 9, 15, 0, 0));
             new ConfigRepository(_db).Set("register_id", "01");
-            new ProductRepository(_db).Insert(new Product
+            new ProductRepository(_db).InsertFromSystem(new Product
             {
                 ProductCode = "P001", Name = "P001", Price = 500000, CostPrice = 300000,
                 Status = "A", OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"

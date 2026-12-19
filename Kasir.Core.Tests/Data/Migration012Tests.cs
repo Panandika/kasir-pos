@@ -102,7 +102,7 @@ namespace Kasir.Tests.Data
             using var db = CreatePreK3Db();
             new Migration_012().Up(db);
 
-            new ProductRepository(db).Insert(new Product
+            new ProductRepository(db).InsertFromSystem(new Product
             {
                 ProductCode = "A2", Name = "X A2", Price = 100, Status = "A",
                 OpenPrice = "N", VatFlag = "N", LuxuryTaxFlag = "N", IsConsignment = "N"
